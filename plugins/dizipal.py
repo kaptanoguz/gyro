@@ -4,6 +4,7 @@ import html as html_lib
 import json
 import logging
 import os
+import random
 import re
 import shutil
 import subprocess
@@ -11,7 +12,9 @@ import tempfile
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from urllib.parse import urljoin, urlparse
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
+from urllib.parse import urljoin, urlparse, urlunparse
 
 from bs4 import BeautifulSoup
 from Crypto.Cipher import AES
@@ -41,6 +44,55 @@ DEFAULT_GATE_SALT = 'HUoAGh2FCm'
 STREAM_RE = re.compile(r'\.([A-Za-z0-9]+)(\?[^#\s]*)?$', re.IGNORECASE)
 
 
+def _host_of(url: str) -> str:
+    # netloc (host:port) so per-port rate limits stay isolated.
+    return (urlparse(url).netloc or '').lower()
+
+
+def _url_on_host(url: str, host: str) -> str:
+    """Rebuild a segment URL on another CDN host, keeping path/query intact."""
+    p = urlparse(url)
+    return urlunparse((p.scheme or 'https', host, p.path, p.params, p.query, ''))
+
+
+def _fallback_hosts(urls) -> list:
+    return list(dict.fromkeys(_host_of(u) for u in urls if _host_of(u)))
+
+
+def _parse_retry_after(value) -> float | None:
+    if not value:
+        return None
+    try:
+        return max(0.0, float(value))
+    except ValueError:
+        pass
+    try:
+        dt = parsedate_to_datetime(value)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return max(0.0, (dt - datetime.now(timezone.utc)).total_seconds())
+    except Exception:
+        return None
+
+
+def _make_download_job(kind, idx, url, path, refresh, hosts, referer, all_urls):
+    alternates = [
+        _url_on_host(url, h) for h in hosts if h and _host_of(url) != h
+    ]
+    return {
+        'kind': kind,
+        'idx': idx,
+        'url': url,
+        'urls': [url] + alternates,
+        'url_index': 0,
+        'path': path,
+        'refresh': refresh,
+        'hosts': list(hosts),
+        'all_urls': all_urls,
+        'referer': referer,
+    }
+
+
 def _parse_attrs(tag: str) -> dict:
     attrs = {}
     for m in re.finditer(r'([A-Za-z0-9\-]+)=(?:"([^"]*)"|([^,]*))', tag or ''):
@@ -65,6 +117,11 @@ class DizipalPlugin(BaseCrawler):
         super().__init__(socketio)
         self._secret_cache = {}
         self._segment_lock = threading.RLock()
+        from requests.adapters import HTTPAdapter
+
+        adapter = HTTPAdapter(pool_connections=32, pool_maxsize=64, max_retries=0)
+        self.session.mount('https://', adapter)
+        self.session.mount('http://', adapter)
 
     # ------------------------------------------------------------------ #
     # Generic helpers
@@ -418,57 +475,179 @@ class DizipalPlugin(BaseCrawler):
         if remote_sync.is_enabled():
             remote_sync.sync_progress(payload)
 
-    def _download_segments(
+    def _download_jobs(
         self,
-        urls,
-        referer,
-        prefix,
-        temp_dir,
+        jobs,
         download_id,
-        label='video',
-        workers=3,
-        progress_offset=0,
+        workers=20,
         progress_total=None,
+        label='segment',
     ):
-        if not urls:
-            return [], 0
+        """Download jobs (video/audio segments) across all CDN hosts.
 
-        paths = [os.path.join(temp_dir, f'{prefix}_{i:06d}.ts') for i in range(len(urls))]
+        A segment whose own host rate-limits (429) or expires (404) is retried
+        on the other hosts listed in the playlist. If every host fails, the
+        relevant playlist is refreshed and the segment is remapped by filename.
+        """
+        if not jobs:
+            return [], [], 0
+
+        total = len(jobs)
+        progress_total = progress_total or total
         state = {'bytes': 0, 'last_emit': 0.0, 'start': time.time(), 'done': 0}
         lock = self._segment_lock
-        total_urls = len(urls)
-        progress_total = progress_total or total_urls
+        cooldown_lock = threading.Lock()
+        cooldowns = {}
+        warned_hosts = set()
 
-        def fetch_one(idx):
-            url = urls[idx]
+        def set_cooldown(host, seconds):
+            with cooldown_lock:
+                cooldowns[host] = max(
+                    cooldowns.get(host, 0.0), time.time() + max(1.0, seconds)
+                )
+
+        def get_cooldown(host):
+            with cooldown_lock:
+                return cooldowns.get(host, 0.0)
+
+        def next_url(job, exclude=None):
+            urls = job['urls']
+            start = job['url_index']
+            for k in range(1, len(urls) + 1):
+                cand = urls[(start + k) % len(urls)]
+                if cand == exclude:
+                    continue
+                if time.time() < get_cooldown(_host_of(cand)):
+                    continue
+                job['url_index'] = (start + k) % len(urls)
+                return cand
+            return None
+
+        def earliest_cooldown():
+            with cooldown_lock:
+                times = [t for t in cooldowns.values() if t > time.time()]
+            return min(times) if times else None
+
+        def refresh_job(job):
+            refresh = job.get('refresh')
+            if not refresh:
+                return None
+            try:
+                new_urls = refresh()
+            except Exception as e:
+                logging.warning('[dizipal] %s oynatma listesi yenilenemedi: %s', label, e)
+                return None
+            if not new_urls:
+                return None
+            old_base = os.path.basename(urlparse(job['urls'][0]).path)
+            new_url = next(
+                (u for u in new_urls if os.path.basename(urlparse(u).path) == old_base),
+                None,
+            )
+            if new_url is None and len(new_urls) == len(job.get('all_urls', [])):
+                new_url = new_urls[job['idx']]
+            if new_url is None or new_url == job['urls'][0]:
+                return None
+            hosts = job.get('hosts') or _fallback_hosts(new_urls)
+            alternates = [
+                _url_on_host(new_url, h) for h in hosts if h and _host_of(new_url) != h
+            ]
+            job['urls'] = [new_url] + alternates
+            job['url_index'] = 0
+            job['hosts'] = list(dict.fromkeys([_host_of(new_url)] + hosts))
+            return new_url
+
+        def fetch_one(job):
+            url = job['urls'][job['url_index']]
             last_exc = None
-            for attempt in range(4):
+            refreshes = 0
+            deadline = time.time() + 900
+            attempt = 0
+            while time.time() < deadline:
+                attempt += 1
+                host = _host_of(url)
+                if time.time() < get_cooldown(host):
+                    nxt = next_url(job)
+                    if nxt:
+                        url = nxt
+                        continue
+                    ready = earliest_cooldown()
+                    wait = max(0.5, min(30.0, (ready or time.time() + 1) - time.time()))
+                    time.sleep(wait)
+                    continue
                 try:
                     r = self.session.get(
                         url,
                         headers={
-                            'Referer': referer,
+                            'Referer': job.get('referer', ''),
                             'User-Agent': self.session.headers.get('User-Agent'),
                         },
                         stream=True,
                         timeout=30,
                     )
+                    if r.status_code == 429:
+                        wait = _parse_retry_after(r.headers.get('Retry-After')) or 20.0
+                        cooldown = min(300.0, max(1.0, wait)) + random.uniform(0, 3)
+                        set_cooldown(host, cooldown)
+                        last_exc = RuntimeError('HTTP 429')
+                        if host not in warned_hosts:
+                            warned_hosts.add(host)
+                            self.emit_status(
+                                download_id,
+                                f'CDN 429 alındı ({host}); alternatif hostlar kullanılıyor...',
+                            )
+                            logging.warning(
+                                '[dizipal] %s: host %s 429 aldı, %.0fs cooldown; '
+                                'alternatif CDN hostlarına geçiyorum',
+                                label, host, cooldown,
+                            )
+                        nxt = next_url(job, exclude=url)
+                        if nxt:
+                            url = nxt
+                            continue
+                        time.sleep(min(30.0, max(1.0, wait)))
+                        continue
                     if r.status_code in (403, 404):
-                        last_exc = RuntimeError(f'HTTP {r.status_code}')
                         r.close()
-                        time.sleep(1.5 * (attempt + 1))
+                        last_exc = RuntimeError(f'HTTP {r.status_code}')
+                        nxt = next_url(job, exclude=url)
+                        if nxt:
+                            url = nxt
+                            continue
+                        if refreshes < 3:
+                            new_url = refresh_job(job)
+                            if new_url:
+                                refreshes += 1
+                                logging.warning(
+                                    "[dizipal] %s segmenti %s CDN'de 404; "
+                                    'oynatma listesi yenilendi, yeni URL denendi',
+                                    label, host,
+                                )
+                                url = new_url
+                                continue
+                        time.sleep(min(10.0, 1.0 + attempt))
                         continue
                     r.raise_for_status()
                     data = r.content
                     if not data:
                         last_exc = RuntimeError('Boş segment')
+                        nxt = next_url(job, exclude=url)
+                        if nxt:
+                            url = nxt
+                            continue
+                        time.sleep(1)
                         continue
-                    # Guard against HTML error pages returned with 200.
                     head = data[:64].lstrip()
                     if head.lower().startswith((b'<!doctype', b'<html')):
-                        last_exc = RuntimeError('Segment HTML hata sayfası döndü.')
+                        last_exc = RuntimeError('Segment HTML hata sayfası döndü')
+                        r.close()
+                        nxt = next_url(job, exclude=url)
+                        if nxt:
+                            url = nxt
+                            continue
+                        time.sleep(1)
                         continue
-                    with open(paths[idx], 'wb') as f:
+                    with open(job['path'], 'wb') as f:
                         f.write(data)
                     with lock:
                         state['bytes'] += len(data)
@@ -483,26 +662,32 @@ class DizipalPlugin(BaseCrawler):
                             eta = (remaining * avg_segment / speed) if speed > 0 else 0
                             self._emit_progress(
                                 download_id,
-                                progress=100.0
-                                * (progress_offset + state['done'])
-                                / progress_total,
+                                progress=100.0 * state['done'] / progress_total,
                                 downloaded_bytes=state['bytes'],
                                 total_bytes=0,
                                 speed=speed,
                                 eta=eta,
                             )
-                    return idx, len(data)
+                    return job['idx'], len(data)
                 except Exception as e:
                     last_exc = e
-                    time.sleep(1.0 * (attempt + 1))
-            raise RuntimeError(f'{label} segmenti indirilemedi ({idx + 1}/{total_urls}): {last_exc}')
+                    nxt = next_url(job, exclude=url)
+                    if nxt:
+                        url = nxt
+                        continue
+                    time.sleep(min(10.0, 1.0 + attempt))
+            raise RuntimeError(
+                f'{label} segmenti indirilemedi ({job["idx"] + 1}/{total}): {last_exc}'
+            )
 
         with ThreadPoolExecutor(max_workers=workers) as executor:
-            futures = [executor.submit(fetch_one, i) for i in range(total_urls)]
+            futures = [executor.submit(fetch_one, job) for job in jobs]
             for future in as_completed(futures):
                 future.result()
 
-        return paths, state['bytes']
+        video_paths = [j['path'] for j in jobs if j['kind'] == 'video']
+        audio_paths = [j['path'] for j in jobs if j['kind'] == 'audio']
+        return video_paths, audio_paths, state['bytes']
 
     def _mux_playlists(
         self,
@@ -876,41 +1061,54 @@ class DizipalPlugin(BaseCrawler):
 
             tmp_dir = tempfile.mkdtemp(prefix='gyro_dizipal_', dir=save_dir)
             try:
+                video_hosts = _fallback_hosts(video_urls)
+                audio_hosts = _fallback_hosts(audio_urls)
+
+                def refresh_video():
+                    text = self._rewrite_segment_extensions(
+                        self._fetch_playlist(video_uri, iframe_url)
+                    )
+                    return self._parse_playlist(text, video_uri)[0]
+
+                def refresh_audio():
+                    if not audio_uri:
+                        return []
+                    text = self._rewrite_segment_extensions(
+                        self._fetch_playlist(audio_uri, iframe_url)
+                    )
+                    return self._parse_playlist(text, audio_uri)[0]
+
+                jobs = []
+                for i, u in enumerate(video_urls):
+                    jobs.append(_make_download_job(
+                        'video', i, u,
+                        os.path.join(tmp_dir, f'video_{i:06d}.ts'),
+                        refresh_video, video_hosts, iframe_url, video_urls,
+                    ))
+                for i, u in enumerate(audio_urls):
+                    jobs.append(_make_download_job(
+                        'audio', i, u,
+                        os.path.join(tmp_dir, f'audio_{i:06d}.ts'),
+                        refresh_audio, audio_hosts, iframe_url, audio_urls,
+                    ))
+
                 self.emit_status(
                     download_id,
-                    f'{len(video_urls)} video + {len(audio_urls)} ses segmenti indiriliyor...',
+                    f'{len(jobs)} segment indiriliyor...',
                 )
 
-                video_paths, video_bytes = self._download_segments(
-                    video_urls,
-                    iframe_url,
-                    'video',
-                    tmp_dir,
+                video_paths, audio_paths, total_bytes = self._download_jobs(
+                    jobs,
                     download_id,
-                    label='video',
-                    workers=3,
-                    progress_offset=0,
-                    progress_total=total_urls,
+                    workers=20,
+                    progress_total=len(jobs),
+                    label='segment',
                 )
-                # Resume overall progress scale after video
-                audio_paths, audio_bytes = [], 0
-                if audio_urls:
-                    audio_paths, audio_bytes = self._download_segments(
-                        audio_urls,
-                        iframe_url,
-                        'audio',
-                        tmp_dir,
-                        download_id,
-                        label='ses',
-                        workers=3,
-                        progress_offset=len(video_urls),
-                        progress_total=total_urls,
-                    )
 
                 self._emit_progress(
                     download_id,
                     progress=95,
-                    downloaded_bytes=video_bytes + audio_bytes,
+                    downloaded_bytes=total_bytes,
                     total_bytes=0,
                     speed=0,
                     eta=0,
