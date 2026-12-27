@@ -1,8 +1,8 @@
 <div align="center">
-  <img src="static/cipherdrop_logo.png" alt="CipherDrop Logo" width="300">
+  <img src="static/gyro_logo.png" alt="Gyro Logo" width="140">
 </div>
 
-# CipherDrop
+# Gyro
 
 Dizibox Downloader'ın komut satırı aracını, **güvenliği artırılmış modüler mimari** ve modern bir Web (Glassmorphism) arayüzüne dönüştürülmüş halidir. 
 
@@ -15,11 +15,39 @@ Dizibox Downloader'ın komut satırı aracını, **güvenliği artırılmış mo
 *   **10 Kat Hız (Paralel İndirme):** HLS/Fragment tabanlı videoları yt-dlp 10 kanallı paralel indirme desteği ile kurar.
 *   **Afiş ve Kütüphane Izgarası:** İndirilenlerin posterleri alınarak "Filmler" ve "Diziler" şeklinde şık kart tasarımlarında listelenir. "Klasörü Aç" butonları ile yerel dosyalara hızlı erişim.
 
-### 🚀 Kurulum
+### 📦 Debian / Ubuntu / Linux Mint (`.deb`) Kurulumu
+
+En güncel sürümü [Releases](https://github.com/kaptanoguz/gyro/releases/latest) sayfasından indirip kurabilirsiniz:
+
+```bash
+sudo apt install ./gyro_2.0.0_all.deb
+```
+
+Kurulumdan sonra uygulama menüsünden **Gyro**'yu açabilir veya terminalden yönetebilirsiniz:
+
+```bash
+gyro              # Arka planda başlatır ve tarayıcıda açar
+gyro --no-open    # Arka planda başlatır (tarayıcı açmaz)
+gyro --server     # Ön planda sunucu olarak çalıştırır
+gyro --status     # Çalışma durumunu gösterir
+gyro --stop       # Çalışan Gyro sürecini durdurur
+```
+
+Kullanıcı ayarları `~/.config/gyro/.env` dosyasından okunur (örnek için `.env.example` dosyasına bakabilirsiniz). Log dosyası ve veritabanı varsayılan olarak kullanıcı yapılandırma dizininde tutulur (`~/.config/gyro/gyro.log`, `~/.config/gyro/db.json`).
+
+**`.deb` paketini yerelde oluşturmak için:**
+
+```bash
+./packaging/build-deb.sh 2.0.0
+```
+
+Çıktı `dist/gyro_2.0.0_all.deb` ve `dist/SHA256SUMS.txt` olarak üretilir.
+
+### 🚀 Kaynaktan Kurulum
 
 1.  **Sanal Ortam ve Bağımlılıkları Yükleyin:**
     ```bash
-    python -m venv venv && source venv/bin/activate
+    python3 -m venv .venv && source .venv/bin/activate
     pip install -r requirements.txt
     ```
 
@@ -27,19 +55,19 @@ Dizibox Downloader'ın komut satırı aracını, **güvenliği artırılmış mo
     ```bash
     cp .env.example .env
     ```
-    *(İsteğe bağlı)* `.env` dosyası içindeki `SECRET_KEY` değerini değiştirebilirsiniz (Örn: `python -c "import secrets; print(secrets.token_hex(32))"`).
+    *(İsteğe bağlı)* `.env` dosyası içindeki `SECRET_KEY` değerini değiştirebilirsiniz (Örn: `python3 -c "import secrets; print(secrets.token_hex(32))"`).
 
 3.  **Uygulamayı Başlatın:**
     ```bash
-    python app.py
+    python3 app.py
     ```
 
 4.  **Tarayıcıdan Erişin:**
-    `http://localhost:5005` adresine gidin.
+    `http://localhost:5006` adresine gidin.
 
 ### 🛠️ Teknolojiler
 
-*   **Backend:** Python 3.12, Flask, Flask-SocketIO
+*   **Backend:** Python 3.12+, Flask, Flask-SocketIO
 *   **Güvenlik ve Mimari:** python-dotenv, Service-Routes ayrımı, Thread-safe JSON Yönetimi.
 *   **Frontend:** Vanilla JS, CSS (Glassmorphism), FontAwesome
 *   **Motor:** yt-dlp, BeautifulSoup4

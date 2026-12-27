@@ -2,84 +2,135 @@
 <html lang="tr">
 <head>
     <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>CipherDrop</title>
-    
-    <!-- Google Fonts: Outfit for UI, JetBrains Mono for numbers -->
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+    <meta name="theme-color" content="#09090b">
+    <meta name="apple-mobile-web-app-capable" content="yes">
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+    <meta name="apple-mobile-web-app-title" content="Gyro">
+    <title>Gyro • Lumbuz Media</title>
+    <link rel="icon" type="image/png" href="/static/favicon.png?v=2">
+    <link rel="apple-touch-icon" href="/static/apple-touch-icon.png?v=2">
+
+    <!-- Fonts: Inter for UI, JetBrains Mono for technical values -->
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-    <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;700&family=Outfit:wght@300;400;600;800&display=swap" rel="stylesheet">
-    
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet">
+
     <!-- Font Awesome -->
     <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
-    
+
     <!-- Custom CSS -->
     <link rel="stylesheet" href="/static/style.css">
 </head>
 <body>
 
     <!-- SIDEBAR -->
-    <div class="sidebar">
+    <aside class="sidebar">
         <div class="logo">
-            <img src="/static/cipherdrop_logo.png" alt="Logo" class="sidebar-logo">
-            <span class="brand-text">Cipher<span>Drop</span></span>
+            <img src="/static/gyro_logo.png?v=2" alt="Gyro" class="sidebar-logo">
+            <div class="brand-meta">
+                <span class="brand-text">Gyro</span>
+                <span class="brand-sub">Lumbuz Media</span>
+            </div>
         </div>
         <nav class="nav-menu">
             <a href="#" class="nav-item active" data-target="view-download">
-                <i class="fas fa-cloud-download-alt"></i> İndirme Merkezi
+                <i class="fas fa-arrow-down"></i> <span>İndirme Merkezi</span>
             </a>
             <a href="#" class="nav-item" data-target="view-series" onclick="loadLibrary()">
-                <i class="fas fa-tv"></i> Diziler
+                <i class="fas fa-tv"></i> <span>Diziler</span>
             </a>
             <a href="#" class="nav-item" data-target="view-movies" onclick="loadLibrary()">
-                <i class="fas fa-film"></i> Filmler
+                <i class="fas fa-film"></i> <span>Filmler</span>
+            </a>
+            <a href="#" class="nav-item" data-target="view-sources">
+                <i class="fas fa-globe"></i> <span>Kaynaklar</span>
             </a>
         </nav>
-    </div>
+        <div class="sidebar-footer">
+            <div id="drive-status-pill" class="drive-pill" style="display: none;">
+                <span class="status-dot"></span>
+                <i class="fab fa-google-drive"></i>
+                <span>Google Drive</span>
+            </div>
+            <button id="btn-logout" class="logout-btn" style="display: none;">
+                <i class="fas fa-sign-out-alt"></i> <span>Çıkış Yap</span>
+            </button>
+        </div>
+    </aside>
 
     <!-- MAIN CONTENT -->
-    <div class="main-content">
-        
+    <main class="main-content">
+
         <!-- DOWNLOAD VIEW -->
         <section id="view-download" class="view active">
-            <div class="header">
-                <h2>Medya İndir</h2>
-            </div>
-            
-            <div class="glass-panel download-box">
-                <div class="input-wrapper">
-                    <i class="fas fa-link"></i>
-                    <input type="text" id="url-input" placeholder="CipherDrop: Video URL'si yapıştırın...">
-                    <!-- Smart Check Indicator -->
-                    <div id="url-indicator" class="url-indicator"><i class="fas fa-check-circle"></i></div>
-                </div>
-                
-                <div class="controls-row">
-                    <div class="toggle-mode">
-                        <span id="label-single" class="active">Tek Bölüm/Film</span>
-                        <label class="switch">
-                            <input type="checkbox" id="mode-toggle">
-                            <span class="slider round"></span>
-                        </label>
-                        <span id="label-season">Tüm Sezon</span>
+            <div class="view-inner">
+                <div class="header">
+                    <div class="header-title-group">
+                        <h2>Medya İndir</h2>
+                        <p class="header-subtitle">Desteklenen kaynaklardan dizi veya film bağlantısı ekleyin.</p>
                     </div>
-                    <button id="btn-download" class="neon-button primary-accent">
-                        <i class="fas fa-download"></i> İndirmeyi Başlat
-                    </button>
                 </div>
-            </div>
 
-            <div class="header" style="margin-top: 2rem;">
-                <h2>İndirme Kuyruğu</h2>
-                <span class="badge" id="queue-count">0 Öğe</span>
-            </div>
-            
-            <div class="glass-panel" style="padding: 0;">
-                <div class="queue-list" id="queue-list">
-                    <!-- Queue items injected here -->
-                    <div class="empty-state">
-                        <i class="fas fa-inbox"></i>
-                        <p>Kuyruk şu an boş.</p>
+                <div class="panel download-box">
+                    <div class="input-wrapper">
+                        <i class="fas fa-link"></i>
+                        <input type="text" id="url-input" placeholder="Dizi veya film bağlantısını yapıştırın...">
+                        <button type="button" id="btn-paste" class="btn-paste" title="Panodan Yapıştır">
+                            <i class="fas fa-paste"></i> Yapıştır
+                        </button>
+                        <div id="url-indicator" class="url-indicator"><i class="fas fa-check-circle"></i></div>
+                    </div>
+
+                    <div class="controls-row">
+                        <div class="controls-toggles">
+                            <div class="toggle-mode">
+                                <span id="label-single" class="active">Tek Bölüm/Film</span>
+                                <label class="switch">
+                                    <input type="checkbox" id="mode-toggle">
+                                    <span class="slider round"></span>
+                                </label>
+                                <span id="label-season">Tüm Sezon</span>
+                            </div>
+                            <div class="toggle-mode" id="target-toggle-wrap" style="display: none;">
+                                <span id="label-local"><i class="fas fa-desktop"></i> Bilgisayarım</span>
+                                <label class="switch">
+                                    <input type="checkbox" id="target-toggle" checked>
+                                    <span class="slider round"></span>
+                                </label>
+                                <span id="label-drive" class="active"><i class="fab fa-google-drive"></i> Google Drive</span>
+                            </div>
+                        </div>
+                        <button id="btn-download" class="btn-primary">
+                            <i class="fas fa-download"></i> İndirmeyi Başlat
+                        </button>
+                    </div>
+                </div>
+
+                <div class="section-block">
+                    <div class="section-header">
+                        <span class="section-label">Desteklenen Kaynaklar</span>
+                        <button type="button" id="btn-all-sources" class="btn-ghost btn-sm">
+                            Tümünü Gör <i class="fas fa-arrow-right"></i>
+                        </button>
+                    </div>
+                    <div class="panel quick-sources-panel">
+                        <div id="quick-sources-list" class="quick-sources-list"></div>
+                    </div>
+                </div>
+
+                <div class="section-block">
+                    <div class="section-header">
+                        <span class="section-label">İndirme Kuyruğu</span>
+                        <span class="badge mono-font" id="queue-count">0 Öğe</span>
+                    </div>
+                    <div class="panel queue-panel">
+                        <div class="queue-list" id="queue-list">
+                            <div class="empty-state">
+                                <i class="fas fa-inbox"></i>
+                                <p>Kuyruk şu an boş.</p>
+                            </div>
+                        </div>
                     </div>
                 </div>
             </div>
@@ -88,12 +139,17 @@
         <!-- SERIES VIEW -->
         <section id="view-series" class="view">
             <div class="header">
-                <h2>İndirilen Diziler</h2>
+                <div class="header-title-group">
+                    <div class="header-title-row">
+                        <h2>Diziler</h2>
+                        <span class="badge mono-font" id="series-count">0</span>
+                    </div>
+                </div>
                 <div class="header-actions">
-                    <button class="neon-button secondary-accent btn-open-folder" data-path="">
+                    <button class="btn-secondary btn-open-folder" data-path="">
                         <i class="fas fa-folder-open"></i> Klasörü Aç
                     </button>
-                    <div class="search-bar glass-input">
+                    <div class="search-bar">
                         <i class="fas fa-search"></i>
                         <input type="text" id="search-series" placeholder="Dizilerde ara...">
                     </div>
@@ -105,12 +161,17 @@
         <!-- MOVIES VIEW -->
         <section id="view-movies" class="view">
             <div class="header">
-                <h2>İndirilen Filmler</h2>
+                <div class="header-title-group">
+                    <div class="header-title-row">
+                        <h2>Filmler</h2>
+                        <span class="badge mono-font" id="movies-count">0</span>
+                    </div>
+                </div>
                 <div class="header-actions">
-                    <button class="neon-button secondary-accent btn-open-folder" data-path="Filmler">
+                    <button class="btn-secondary btn-open-folder" data-path="Filmler">
                         <i class="fas fa-folder-open"></i> Klasörü Aç
                     </button>
-                    <div class="search-bar glass-input">
+                    <div class="search-bar">
                         <i class="fas fa-search"></i>
                         <input type="text" id="search-movies" placeholder="Filmlerde ara...">
                     </div>
@@ -119,14 +180,37 @@
             <div id="movies-grid" class="media-grid"></div>
         </section>
 
-    </div>
+        <!-- SOURCES VIEW -->
+        <section id="view-sources" class="view">
+            <div class="header">
+                <div class="header-title-group">
+                    <h2>Kaynaklar</h2>
+                    <p class="header-subtitle">Desteklenen dizi ve film sitelerini açın veya adresini kopyalayın.</p>
+                </div>
+                <div class="header-actions">
+                    <div class="filter-pills" id="source-filters">
+                        <button type="button" class="filter-pill active" data-cat="all">Tümü</button>
+                        <button type="button" class="filter-pill" data-cat="film">Film</button>
+                        <button type="button" class="filter-pill" data-cat="dizi">Dizi</button>
+                        <button type="button" class="filter-pill" data-cat="film-dizi">Film &amp; Dizi</button>
+                    </div>
+                    <div class="search-bar">
+                        <i class="fas fa-search"></i>
+                        <input type="text" id="search-sources" placeholder="Kaynaklarda ara...">
+                    </div>
+                </div>
+            </div>
+            <div id="sources-grid" class="sources-grid"></div>
+        </section>
+
+    </main>
 
     <!-- EPISODES MODAL -->
     <div id="episodes-modal" class="modal-overlay">
-        <div class="modal-content glass-panel">
+        <div class="modal-content panel">
             <div class="modal-header">
                 <h3 id="ep-show-name">Dizi Adı</h3>
-                <button class="close-btn close-modal-ep"><i class="fas fa-times"></i></button>
+                <button class="close-btn close-modal-ep" aria-label="Kapat"><i class="fas fa-times"></i></button>
             </div>
             <div class="episodes-list" id="episodes-list"></div>
         </div>
@@ -140,28 +224,28 @@
                     <h2 id="player-title">Bölüm Adı</h2>
                     <h4 id="player-subtitle">Dizi/Film</h4>
                 </div>
-                <button class="close-btn close-player"><i class="fas fa-times"></i></button>
+                <button class="close-btn close-player" aria-label="Kapat"><i class="fas fa-times"></i></button>
             </div>
-            
-            <video id="custom-video" preload="metadata">
+
+            <video id="custom-video" preload="metadata" playsinline webkit-playsinline>
                 Tarayıcınız HTML5 video desteklemiyor.
             </video>
-            
+
             <div class="player-controls">
                 <div class="progress-container" id="progress-container">
                     <div class="progress-bar" id="progress-bar"></div>
                 </div>
                 <div class="controls-main">
                     <div class="controls-left">
-                        <button id="play-pause-btn"><i class="fas fa-play"></i></button>
+                        <button id="play-pause-btn" aria-label="Oynat / Duraklat"><i class="fas fa-play"></i></button>
                         <div class="volume-container">
-                            <button id="mute-btn"><i class="fas fa-volume-up"></i></button>
+                            <button id="mute-btn" aria-label="Sesi Kapat / Aç"><i class="fas fa-volume-up"></i></button>
                             <input type="range" id="volume-slider" min="0" max="1" step="0.1" value="1">
                         </div>
                         <span class="time-display mono-font"><span id="current-time">00:00</span> / <span id="duration">00:00</span></span>
                     </div>
                     <div class="controls-right">
-                        <button id="fullscreen-btn"><i class="fas fa-expand"></i></button>
+                        <button id="fullscreen-btn" aria-label="Tam Ekran"><i class="fas fa-expand"></i></button>
                     </div>
                 </div>
             </div>

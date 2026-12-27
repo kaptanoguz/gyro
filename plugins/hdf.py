@@ -1,295 +1,347 @@
+import json
 import os
 import re
-import requests
+import shutil
+from urllib.parse import urljoin, urlparse
+
 import yt_dlp
 from bs4 import BeautifulSoup
-import shutil
-from plugins.base_crawler import BaseCrawler
+
 from config import Config
+from plugins.base_crawler import BaseCrawler, SiteBlockedError
+from services.drive_service import drive_service
+
+EPISODE_URL_RE = re.compile(r'(?:/bolum/|(\d+)-sezon-(\d+)-bolum)', re.IGNORECASE)
+EPISODE_TITLE_RE = re.compile(r'(\d+)\.\s*Sezon\s*(\d+)\.\s*Bölüm', re.IGNORECASE)
+
 
 class HDFPlugin(BaseCrawler):
     def __init__(self, socketio=None):
         super().__init__(socketio)
 
     def _log_and_emit(self, download_id, msg, is_error=False):
-        status_type = 'error' if is_error else 'info'
-        print(f"[HDF PLUGIN] {msg}")
-        if self.socketio:
-            self.socketio.emit('download_progress', {
-                'id': download_id, 'status': status_type, 'message': msg
-            }, namespace='/')
+        self.emit_status(download_id, msg, status='error' if is_error else 'info')
 
     def check_ffmpeg(self, download_id):
         if not shutil.which('ffmpeg'):
-            self._log_and_emit(download_id, "UYARI: ffmpeg sisteminizde yüklü değil! M3U8 (HLS) videoları indirilemeyebilir.", is_error=False)
+            self._log_and_emit(
+                download_id,
+                'UYARI: ffmpeg sisteminizde yüklü değil! M3U8 (HLS) videoları indirilemeyebilir.',
+            )
 
-    def extract_fallback(self, soup, download_id):
-        # 1. Search IFRAMEs
-        keywords = ['embed', 'player', 'vidmoly', 'dood', 'stream', 'aparat']
+    @staticmethod
+    def _get_origin(url: str) -> str:
+        parsed = urlparse(url)
+        return f'{parsed.scheme}://{parsed.netloc}'
+
+    def _fetch(self, url: str, headers=None, timeout: int = 20):
+        r = self.session.get(url, headers=headers, timeout=timeout)
+        if self.is_cloudflare_challenge(r):
+            raise SiteBlockedError(
+                'Bu HDFilmCehennemi adresi şu anda Cloudflare bot koruması (challenge) '
+                'arkasında olduğu için otomatik indirilemiyor. Korumasız güncel bir ayna adres deneyin.'
+            )
+        r.raise_for_status()
+        return r
+
+    def extract_fallback(self, soup, download_id, base_origin: str):
+        keywords = ('embed', 'player', 'vidmoly', 'dood', 'stream', 'aparat', 'fastplay', 'setplay')
         for iframe in soup.find_all('iframe'):
-            src = iframe.get('src')
-            if src:
-                if any(k in src.lower() for k in keywords):
-                    if src.startswith('//'): src = 'https:' + src
-                    elif src.startswith('/'): src = 'https://www.hdfilmcehennemi.now' + src
-                    self._log_and_emit(download_id, f"Uyumlu Iframe kaynağı bulundu: {src}")
-                    return src
-        
-        # 2. Search Script Tags for .m3u8
+            src = iframe.get('src') or iframe.get('data-src')
+            if src and any(k in src.lower() for k in keywords):
+                resolved = urljoin(base_origin + '/', src)
+                self._log_and_emit(download_id, f'Uyumlu Iframe kaynağı bulundu: {resolved}')
+                return resolved
+
         for script in soup.find_all('script'):
             if script.string:
                 match = re.search(r'https?://[^\'"\s]+\.m3u8[^\'"]*', script.string)
                 if match:
                     src = match.group(0)
-                    self._log_and_emit(download_id, f"Script içerisinde HLS/m3u8 akışı bulundu: {src}")
+                    self._log_and_emit(download_id, f'Script içerisinde HLS/m3u8 akışı bulundu: {src}')
                     return src
-                    
-        # 3. Search Data Attributes
+
         for tag in soup.find_all(['div', 'video', 'span', 'a']):
             src = tag.get('data-video-src') or tag.get('data-source') or tag.get('data-src')
             if src and 'http' in src:
-                self._log_and_emit(download_id, f"Data attribute kaynağı bulundu: {src}")
+                self._log_and_emit(download_id, f'Data attribute kaynağı bulundu: {src}')
                 return src
-                
+
         return None
 
-    def get_info(self, url):
+    def get_season_links(self, url):
         try:
-            r = self.session.get(url, timeout=15)
+            r = self._fetch(url, timeout=15)
             soup = BeautifulSoup(r.text, 'html.parser')
-            
-            # Title - Prioritize og:title as it's usually cleaner
-            title = "Bilinmiyor"
-            meta_title = soup.find('meta', property='og:title')
-            if meta_title:
-                title = meta_title.get('content')
-            else:
-                title_tag = soup.find('h1')
-                if title_tag:
-                    title = title_tag.text.strip()
-            
-            # Clean title from common suffixes
-            title = title.split('|')[0].replace('izle', '').strip()
-            
-            # Poster
-            poster_url = "N/A"
-            meta_poster = soup.find('meta', property='og:image')
-            if meta_poster:
-                poster_url = meta_poster.get('content')
-            
-            # Check if it's a series or movie
-            is_series = '/dizi/' in url or '/bolum/' in url
-            
-            if is_series:
-                # For series, try to get specific episode info if link is an episode
-                # But if it's the main series page, we just return the show info
-                return {
-                    'show': title,
-                    'season': '1', # Default
-                    'episode': '1', # Default
-                    'title': title,
-                    'poster': poster_url,
-                    'url': url,
-                    'source': 'HDFilmCehennemi'
-                }
-            else:
-                # For movies
-                return {
-                    'show': 'Film',
-                    'season': '-',
-                    'episode': '-',
-                    'title': title,
-                    'poster': poster_url,
-                    'url': url,
-                    'source': 'HDFilmCehennemi'
-                }
-        except Exception as e:
-            print(f"HDF info hatası: {e}")
-            return None
+            base_host = (urlparse(url).hostname or '').lower()
+
+            links = []
+            seen = set()
+            for a in soup.find_all('a', href=True):
+                href = urljoin(url, a['href'])
+                parsed_href = urlparse(href)
+                if parsed_href.hostname and parsed_href.hostname.lower() != base_host:
+                    continue
+                if EPISODE_URL_RE.search(href) and href not in seen:
+                    seen.add(href)
+                    links.append(href)
+            return links or [url]
+        except SiteBlockedError:
+            raise
+        except Exception:
+            return [url]
+
+    def get_info(self, url):
+        r = self._fetch(url, timeout=15)
+        soup = BeautifulSoup(r.text, 'html.parser')
+
+        title = 'Bilinmiyor'
+        meta_title = soup.find('meta', property='og:title')
+        if meta_title and meta_title.get('content'):
+            title = meta_title.get('content')
+        else:
+            title_tag = soup.find('h1')
+            if title_tag:
+                title = title_tag.get_text(strip=True)
+
+        title = title.split('|')[0]
+        title = re.sub(r'\b(?:full\s*hd|hd|izle)\b', '', title, flags=re.IGNORECASE)
+        title = ' '.join(title.split()).strip(' -|') or 'Bilinmiyor'
+
+        poster_url = 'N/A'
+        meta_poster = soup.find('meta', property='og:image')
+        if meta_poster and meta_poster.get('content'):
+            poster_url = urljoin(url, meta_poster.get('content').strip())
+
+        is_series = '/dizi/' in url or '/bolum/' in url or bool(
+            re.search(r'-\d+-sezon-\d+-bolum', url, re.IGNORECASE)
+        )
+
+        if is_series:
+            season_no, episode_no = '1', '1'
+            m_title = EPISODE_TITLE_RE.search(title)
+            m_url = re.search(r'(\d+)-sezon-(\d+)-bolum', url, re.IGNORECASE)
+            if m_title:
+                season_no, episode_no = m_title.group(1), m_title.group(2)
+            elif m_url:
+                season_no, episode_no = m_url.group(1), m_url.group(2)
+
+            show_name = re.split(
+                r'\d+\s*\.?\s*Sezon', title, flags=re.IGNORECASE
+            )[0].strip(' -|') or title
+
+            return {
+                'show': show_name,
+                'season': season_no,
+                'episode': episode_no,
+                'title': title,
+                'poster': poster_url,
+                'url': url,
+                'source': 'HDFilmCehennemi',
+            }
+
+        return {
+            'show': 'Film',
+            'season': '-',
+            'episode': '-',
+            'title': title,
+            'poster': poster_url,
+            'url': url,
+            'source': 'HDFilmCehennemi',
+        }
+
+    def _resolve_ajax_players(self, soup, page_url: str, base_origin: str, nonce: str, download_id: str):
+        tabs = []
+        for a in soup.find_all('a'):
+            if a.get('data-post-id') and (a.get('data-player-name') or 'options2' in (a.get('class') or [])):
+                tabs.append(a)
+
+        def tab_priority(tag):
+            name = (tag.get('data-player-name') or '').lower()
+            if 'fastplay' in name:
+                return 0
+            if 'setplay' in name:
+                return 1
+            return 2
+
+        tabs.sort(key=tab_priority)
+        ajax_url = f'{base_origin}/wp-admin/admin-ajax.php'
+        headers = {
+            'Referer': page_url,
+            'X-Requested-With': 'XMLHttpRequest',
+            'Origin': base_origin,
+        }
+
+        for tab in tabs:
+            player_name = tab.get('data-player-name') or 'Unknown'
+            payload = {
+                'action': 'get_video_url',
+                'nonce': nonce,
+                'post_id': tab.get('data-post-id'),
+                'player_name': player_name,
+                'part_key': tab.get('data-part-key') or '',
+            }
+            self._log_and_emit(download_id, f'AJAX isteği gönderiliyor... (Oynatıcı: {player_name})')
+            try:
+                r_ajax = self.session.post(ajax_url, data=payload, headers=headers, timeout=20)
+                if self.is_cloudflare_challenge(r_ajax):
+                    raise SiteBlockedError(
+                        'HDFilmCehennemi AJAX isteği Cloudflare korumasına takıldı.'
+                    )
+                ajax_data = r_ajax.json()
+            except SiteBlockedError:
+                raise
+            except ValueError:
+                self._log_and_emit(download_id, f'AJAX geçersiz JSON yanıtı döndü ({player_name}).')
+                continue
+            except Exception as e:
+                self._log_and_emit(download_id, f'AJAX isteği başarısız ({player_name}): {e}')
+                continue
+
+            if ajax_data.get('success') and ajax_data.get('data'):
+                data_val = ajax_data['data']
+                video_url = data_val['url'] if isinstance(data_val, dict) and 'url' in data_val else str(data_val)
+                self._log_and_emit(download_id, f'AJAX Başarılı! Oynatıcı URL: {video_url}')
+                return video_url
+            self._log_and_emit(download_id, f'AJAX başarısız ({player_name}): {ajax_data}')
+
+        return None
 
     def download(self, info, download_id):
+        self.last_error = None
         url = info['url']
-        # Use a browser-like User-Agent to avoid simplified HTML
-        self.session.headers.update({
-            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
-            'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8',
-            'Accept-Language': 'tr-TR,tr;q=0.9,en-US;q=0.8,en;q=0.7',
-        })
-        
+        base_origin = self._get_origin(url)
+
         try:
-            r = self.session.get(url, timeout=30)
+            show_name = info.get('show', 'Film')
+            is_movie = show_name == 'Film' or info.get('season') == '-'
+
+            if is_movie:
+                save_dir, filename, drive_rel_path = self.build_movie_output(info['title'])
+                info['media_type'] = 'movie'
+            else:
+                save_dir, filename, drive_rel_path = self.build_series_output(
+                    show_name,
+                    info.get('season', '1'),
+                    info.get('episode', '1'),
+                    info.get('title', ''),
+                )
+                info['media_type'] = 'series'
+
+            os.makedirs(save_dir, exist_ok=True)
+            output_path = os.path.join(save_dir, filename)
+            info['output_path'] = output_path
+            info['drive_rel_path'] = drive_rel_path
+
+            use_drive = drive_service.is_enabled() and not info.get('skip_upload')
+            if use_drive and drive_service.exists_in_library(drive_rel_path):
+                self._log_and_emit(
+                    download_id,
+                    'Dosya zaten Google Drive kütüphanesinde mevcut, atlanıyor.',
+                )
+                info['skip_upload'] = True
+                return True
+
+            if os.path.isfile(output_path) and os.path.getsize(output_path) > 1024 * 1024:
+                self._log_and_emit(download_id, 'Dosya zaten mevcut, atlanıyor.')
+                return True
+
+            r = self._fetch(url, timeout=30)
             soup = BeautifulSoup(r.text, 'html.parser')
 
             self.check_ffmpeg(download_id)
-            self._log_and_emit(download_id, "HDFilmCehennemi video kaynağı çözümleniyor...")
+            self._log_and_emit(download_id, 'HDFilmCehennemi video kaynağı çözümleniyor...')
 
-            # 1. Scrape the nonce using a very flexible regex
-            # We look for something like nonce: 'e1b94ba64b' or "nonce":"e1b94ba64b"
             nonce = None
-            
-            # Pattern 1: Specifically near videoAjax (broad search)
-            # Find the videoAjax block first
             video_ajax_block = re.search(r'videoAjax\s*=\s*\{([^}]+)\}', r.text, re.DOTALL)
             if video_ajax_block:
-                block_content = video_ajax_block.group(1)
-                m = re.search(r'nonce\s*:\s*[\'"]([a-f0-9]{10,12})[\'"]', block_content)
+                m = re.search(r'nonce\s*:\s*[\'"]([a-f0-9]{10,12})[\'"]', video_ajax_block.group(1))
                 if m:
                     nonce = m.group(1)
-            
-            # Pattern 2: Global search for the first 10-char hex nonce in a script that looks like it's for video
+
             if not nonce:
                 nonce_matches = re.findall(r'nonce\s*:\s*[\'"]([a-f0-9]{10,12})[\'"]', r.text)
                 if nonce_matches:
-                    # In HDF, the video nonce is usually one of the first few
                     nonce = nonce_matches[0]
-            
+
             if not nonce:
-                self._log_and_emit(download_id, "HDF Nonce bulunamadı! Normal kaynak araması (Fallback) denenecek.")
+                self._log_and_emit(download_id, 'HDF Nonce bulunamadı! Alternatif kaynak araması denenecek.')
             else:
-                self._log_and_emit(download_id, f"HDF Nonce başarıyla yakalandı: {nonce}")
-            
+                self._log_and_emit(download_id, f'HDF Nonce yakalandı: {nonce}')
+
             video_url_orig = None
-            
-            # --- YÖNTEM 1: AJAX TABANLI OYNATICI (FastPlay, SetPlay vb.) ---
-            self._log_and_emit(download_id, "Adım 1: AJAX tabanlı oynatıcılar (FastPlay/SetPlay) aranıyor...")
-            tab = soup.find('a', attrs={'data-player-name': 'FastPlay'})
-            if not tab:
-                # Fallback to any available player if FastPlay is missing
-                tab = soup.find('a', class_='options2')
-            
-            if tab and nonce:
-
-                post_id = tab.get('data-post-id')
-                player_name = tab.get('data-player-name')
-                part_key = tab.get('data-part-key')
-                
-                # The AJAX endpoint
-                ajax_url = "https://www.hdfilmcehennemi.now/wp-admin/admin-ajax.php"
-                
-                # Form data for the AJAX request
-                payload = {
-                    'action': 'get_video_url',
-                    'nonce': nonce,
-                    'post_id': post_id,
-                    'player_name': player_name,
-                    'part_key': part_key
-                }
-
-                headers = {
-                    'Referer': url,
-                    'X-Requested-With': 'XMLHttpRequest',
-                    'Origin': 'https://www.hdfilmcehennemi.now'
-                }
-
-                self._log_and_emit(download_id, f"AJAX isteği gönderiliyor... (Oynatıcı: {player_name})")
-                r_ajax = self.session.post(ajax_url, data=payload, headers=headers, timeout=20)
-                ajax_data = r_ajax.json()
-                
-                if ajax_data.get('success') and ajax_data.get('data'):
-                    data_val = ajax_data['data']
-                    if isinstance(data_val, dict) and 'url' in data_val:
-                        video_url_orig = data_val['url']
-                    else:
-                        video_url_orig = str(data_val)
-                    self._log_and_emit(download_id, f"AJAX Başarılı! Oynatıcı URL: {video_url_orig}")
-                else:
-                    self._log_and_emit(download_id, f"AJAX Başarısız oldu. Yanıt: {ajax_data}")
-
-            # --- YÖNTEM 2: FALLBACK (İframe, script içi m3u8, data attributes) ---
-            if not video_url_orig:
-                self._log_and_emit(download_id, "Adım 2: Alternatif modda oynatıcı/iframe aranıyor...")
-                video_url_orig = self.extract_fallback(soup, download_id)
+            if nonce:
+                video_url_orig = self._resolve_ajax_players(soup, url, base_origin, nonce, download_id)
 
             if not video_url_orig:
-                self._log_and_emit(download_id, "Kritik Hata: Analiz edilen sayfada bilinen hiçbir video kaynağı (FastPlay, Iframe, Embed, M3U8) bulunamadı!", is_error=True)
-                return False
+                self._log_and_emit(download_id, 'Alternatif modda oynatıcı/iframe aranıyor...')
+                video_url_orig = self.extract_fallback(soup, download_id, base_origin)
 
-            # Convert iframe URL to manifest URL if it's FastPlay or SetPlay
+            if not video_url_orig:
+                raise RuntimeError(
+                    'Analiz edilen sayfada bilinen hiçbir video kaynağı (FastPlay, SetPlay, Iframe, M3U8) bulunamadı.'
+                )
+
             video_url = video_url_orig
-            
-            if 'fastplay.mom' in video_url:
+            if 'fastplay.' in video_url:
+                fast_origin = self._get_origin(video_url)
                 video_id = video_url.rstrip('/').split('/')[-1]
-                video_url = f"https://fastplay.mom/manifests/{video_id}/master.txt"
-                self._log_and_emit(download_id, f"FastPlay Manifest URL oluşturuldu: {video_url}")
-            elif 'setplay.shop' in video_url or 'index.php' in video_url:
-                self._log_and_emit(download_id, f"SetPlay/Ara Oynatıcı algılandı, sayfa çözümleniyor: {video_url}")
+                video_url = f'{fast_origin}/manifests/{video_id}/master.txt'
+                self._log_and_emit(download_id, f'FastPlay Manifest URL oluşturuldu: {video_url}')
+            elif 'setplay.' in video_url or 'index.php' in video_url:
+                self._log_and_emit(download_id, f'SetPlay/Ara Oynatıcı çözümleniyor: {video_url}')
                 try:
-                    import json
                     player_r = self.session.get(video_url, headers={'Referer': url}, timeout=15)
-                    # SetPlay FirePlayer JSON konfigürasyonunu yakala
-                    match = re.search(r'FirePlayer\([^,]+,\s*(\{.*?\})\s*,\s*(?:false|true)\);', player_r.text, re.DOTALL)
+                    match = re.search(
+                        r'FirePlayer\([^,]+,\s*(\{.*?\})\s*,\s*(?:false|true)\);',
+                        player_r.text,
+                        re.DOTALL,
+                    )
                     if match:
                         data = json.loads(match.group(1))
                         video_url_path = data.get('videoUrl', '')
                         video_server = str(data.get('videoServer', ''))
-                        host_list = data.get('hostList', {})
-                        
-                        domain_list = host_list.get(video_server, [])
+                        domain_list = data.get('hostList', {}).get(video_server, [])
                         if domain_list and video_url_path:
-                            # İlk aktif domaini seç
                             domain = domain_list[0]
-                            # Path genellikle '\/cdn\/hls\/...' şeklinde başlar, temizle
                             video_url_path = video_url_path.replace('\\/', '/')
-                            video_url = f"https://{domain}{video_url_path}#.m3u8"
-                            self._log_and_emit(download_id, f"SetPlay şifresi kırıldı. Gerçek Manifest URL: {video_url}")
-                        else:
-                            # JSON çözülemezse genel deneme
-                            m_file = re.search(r'(?:file|src)\s*:\s*[\'"](https?://[^\'"]+)[\'"]', player_r.text)
-                            if m_file:
-                                video_url = m_file.group(1).replace('\\/', '/')
-                                if video_url.endswith('.txt'): video_url += '#.m3u8'
-                                self._log_and_emit(download_id, f"Ara oynatıcıdan Manifest URL çıkarıldı: {video_url}")
-                    else:
-                        # Diğer basit oynatıcılar (FirePlayer olmayan)
-                        match = re.search(r'(?:file|src)\s*:\s*[\'"](https?://[^\'"]+)[\'"]', player_r.text)
-                        if match:
-                            video_url = match.group(1).replace('\\/', '/')
+                            video_url = f'https://{domain}{video_url_path}#.m3u8'
+                            self._log_and_emit(download_id, f'SetPlay Manifest URL: {video_url}')
+                    if video_url == video_url_orig:
+                        m_file = re.search(
+                            r'(?:file|src)\s*:\s*[\'"](https?://[^\'"]+)[\'"]', player_r.text
+                        )
+                        if m_file:
+                            video_url = m_file.group(1).replace('\\/', '/')
                             if video_url.endswith('.txt'):
                                 video_url += '#.m3u8'
-                            self._log_and_emit(download_id, f"Ara oynatıcıdan Manifest URL çıkarıldı: {video_url}")
+                            self._log_and_emit(download_id, f'Ara oynatıcı URL: {video_url}')
                 except Exception as e:
-                    self._log_and_emit(download_id, f"Ara oynatıcı çözümlenirken hata: {e}")
-            
-            # Save logic
-            show_name = info.get('show', 'Film')
-            title_sanitized = self.sanitize_filename(info['title'])
-            is_movie = show_name == 'Film' or info.get('season') == '-'
-            
-            if is_movie:
-                # Each movie in its own folder inside MOVIES_DIR
-                save_dir = os.path.join(Config.MOVIES_DIR, title_sanitized)
-                filename = f"{title_sanitized}.mp4"
-            else:
-                save_dir = os.path.join(Config.SERIES_DIR, self.sanitize_filename(show_name))
-                filename = f"{title_sanitized}.mp4"
-            
-            if not os.path.exists(save_dir): os.makedirs(save_dir)
-            output_path = os.path.join(save_dir, filename)
-            self._log_and_emit(download_id, f"Hedef Dosya Yolu: {output_path}")
-            
-            # Poster
-            if info.get('poster'):
-                self.download_poster(info['poster'], os.path.join(save_dir, "poster.jpg"))
-            
-            # 4. Download with yt-dlp
-            # NEW: Determine Referer dynamically based on the player URL
-            player_domain = video_url_orig.split('/')[2] if '://' in video_url_orig else 'hdfilmcehennemi.now'
-            fixed_referer = f"https://{player_domain}/"
-            
-            # Special case for FastPlay fragments
-            if 'fastplay.mom' in video_url_orig:
-                fixed_referer = "https://fastplay.mom/"
-            
-            self._log_and_emit(download_id, f"yt-dlp Motoru Başlatılıyor... | Referer: {fixed_referer}")
-            
+                    self._log_and_emit(download_id, f'Ara oynatıcı çözümlenirken hata: {e}')
+
+            self._log_and_emit(download_id, f'Hedef Dosya Yolu: {output_path}')
+            if info.get('poster') and info.get('poster') != 'N/A' and not use_drive:
+                poster_dir = (
+                    os.path.dirname(save_dir)
+                    if (not is_movie and Config.LUMBUZ_NAMING)
+                    else save_dir
+                )
+                self.download_poster(info['poster'], os.path.join(poster_dir, 'poster.jpg'))
+
+            parsed_player = urlparse(video_url_orig)
+            player_origin = f'{parsed_player.scheme}://{parsed_player.netloc}' if parsed_player.netloc else base_origin
+            fixed_referer = f'{player_origin}/'
+
+            self._log_and_emit(download_id, f'yt-dlp Motoru Başlatılıyor... | Referer: {fixed_referer}')
+
             ydl_opts = {
                 'outtmpl': output_path,
-                'quiet': False,
-                'no_warnings': False,
+                'quiet': True,
+                'no_warnings': True,
                 'http_headers': {
                     'User-Agent': self.session.headers.get('User-Agent'),
                     'Referer': fixed_referer,
-                    'Origin': f"https://{player_domain}",
+                    'Origin': player_origin,
                     'Accept': '*/*',
                     'Accept-Language': 'tr-TR,tr;q=0.9,en-US;q=0.8,en;q=0.7',
                 },
@@ -298,23 +350,23 @@ class HDFPlugin(BaseCrawler):
                 'fragment_retries': 15,
                 'concurrent_fragment_downloads': 10,
                 'nocheckcertificate': True,
-                'ignoreerrors': True,
-                # Kullanıcı talebi üzerine ekstra parametreler
+                'ignoreerrors': False,
                 'noplaylist': True,
-                'external_downloader_args': ['-loglevel', 'info'],
+                'merge_output_format': 'mp4',
+                'hls_prefer_ffmpeg': True,
+                'external_downloader_args': ['-loglevel', 'panic', '-hide_banner'],
             }
+            if Config.DOWNLOAD_PROXY:
+                ydl_opts['proxy'] = Config.DOWNLOAD_PROXY
 
             with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-                # ffmpeg'i önceliklendir (kullanıcı talebi)
-                ydl.params['hls_prefer_ffmpeg'] = True
-                ydl.params['hls_prefer_native'] = False
                 ydl.download([video_url])
-            
-            self._log_and_emit(download_id, f"İndirme motoru işlemi tamamladı.")
-            return True
-            
+
+            if not os.path.isfile(output_path) or os.path.getsize(output_path) == 0:
+                raise RuntimeError('İndirme sonrası video dosyası oluşturulamadı.')
+
+            self._log_and_emit(download_id, 'İndirme motoru işlemi tamamladı.')
             return True
         except Exception as e:
-            if self.socketio:
-                self.socketio.emit('download_progress', {'id': download_id, 'status': 'error', 'error': str(e)}, namespace='/')
+            self._log_and_emit(download_id, str(e), is_error=True)
             return False
