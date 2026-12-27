@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-VERSION="${1:-2.0.2}"
+VERSION="${1:-2.0.3}"
 ARCH="all"
 PKG_NAME="gyro"
 
