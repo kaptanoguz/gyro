@@ -9,7 +9,7 @@ Dizibox Downloader'ın komut satırı aracını, **güvenliği artırılmış mo
 ### 🌟 Premium V2 Özellikleri
 
 *   **Modern Web Arayüzü :** Koyu tema, akıllı bildirimler (Toasts), neon vurgular ve indirme animasyonlarıyla göz alıcı bir tasarım.
-*   **Modüler Crawler Mimarisi:** Dizibox ve HDFilmCehennemi gibi birden fazla siteyi `plugins/` klasörü üzerinden kolayca destekler ve eş zamanlı dizi/film indirir.
+*   **Modüler Crawler Mimarisi:** Dizibox, HDFilmCehennemi, Dizipal (`dizipal2337.com` ve aynaları) gibi birden fazla siteyi `plugins/` klasörü üzerinden kolayca destekler ve eş zamanlı dizi/film indirir.
 *   **Kapsamlı Güvenlik:** CORS (Sadece yerel izinler), URL doğrulama, Domain filtreleri, Path Traversal korumaları ve atomik DB yazımlarıyla tamamen güvenli arka plan.
 *   **Dahili Gelişmiş Video Oynatıcı:** Kısayol (Space/F/Oklar) uyumlu, modal içi tam ekran ve özel progress çubuğu ile entegre izleme.
 *   **10 Kat Hız (Paralel İndirme):** HLS/Fragment tabanlı videoları yt-dlp 10 kanallı paralel indirme desteği ile kurar.

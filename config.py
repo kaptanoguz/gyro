@@ -98,6 +98,14 @@ class Config:
             'badge': 'Dizi',
         },
         {
+            'id': 'dizipal',
+            'name': 'Dizipal',
+            'url': 'https://dizipal2337.com/',
+            'host_pattern': r'^(?:www\.)?dizipal\d*\.[a-z]{2,10}$',
+            'category': 'dizi',
+            'badge': 'Dizi',
+        },
+        {
             'id': 'hdfilmcehennemi',
             'name': 'HDFilmCehennemi',
             'url': 'https://www.hdfilmcehennemi.nl/',
