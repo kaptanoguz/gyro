@@ -24,10 +24,14 @@ class DriveService:
             return False
         norm = drive_rel_path.lstrip('/')
         if norm.startswith('Diziler/'):
+            if os.path.realpath(Config.LIBRARY_SERIES_DIR) == os.path.realpath(Config.SERIES_DIR):
+                return False
             rel = norm[len('Diziler/'):]
             candidate = os.path.join(Config.LIBRARY_SERIES_DIR, rel)
             return os.path.isfile(candidate) and os.path.getsize(candidate) > 0
         if norm.startswith('Filmler/'):
+            if os.path.realpath(Config.LIBRARY_MOVIES_DIR) == os.path.realpath(Config.MOVIES_DIR):
+                return False
             rel = norm[len('Filmler/'):]
             candidate = os.path.join(Config.LIBRARY_MOVIES_DIR, rel)
             return os.path.isfile(candidate) and os.path.getsize(candidate) > 0
