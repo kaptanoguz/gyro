@@ -846,6 +846,29 @@ input:checked + .slider:before {
     border-color: rgba(16, 185, 129, 0.22);
 }
 
+.source-mirrors {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.35rem;
+}
+
+.source-mirror-pill {
+    font-size: 0.7rem;
+    color: var(--text-muted);
+    text-decoration: none;
+    padding: 2px 7px;
+    border-radius: 5px;
+    border: 1px solid var(--border-subtle);
+    background: rgba(255, 255, 255, 0.02);
+    transition: color 0.15s ease, border-color 0.15s ease, background 0.15s ease;
+}
+
+.source-mirror-pill:hover {
+    color: var(--text-primary);
+    border-color: var(--border-default);
+    background: rgba(255, 255, 255, 0.06);
+}
+
 .source-actions {
     display: flex;
     gap: 0.5rem;

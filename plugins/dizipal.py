@@ -41,7 +41,73 @@ _FALLBACK_SECRET = (
     'CvZy33p6I7wFBvL4fnXBYH84aUIyWGTRvM2G5cfoNf4705tO2kv'
 )
 DEFAULT_GATE_SALT = 'HUoAGh2FCm'
-STREAM_RE = re.compile(r'\.([A-Za-z0-9]+)(\?[^#\s]*)?$', re.IGNORECASE)
+
+
+def _extract_poster_url(value, base_url: str) -> str | None:
+    """Extract and normalize a poster URL from JSON-LD string, dict, or list."""
+    if not value:
+        return None
+    if isinstance(value, str):
+        candidate = value.strip()
+        return urljoin(base_url, candidate) if candidate else None
+    if isinstance(value, dict):
+        for key in ('url', '@id'):
+            raw = value.get(key)
+            if isinstance(raw, str) and raw.strip():
+                return urljoin(base_url, raw.strip())
+        return None
+    if isinstance(value, list):
+        for item in value:
+            found = _extract_poster_url(item, base_url)
+            if found:
+                return found
+    return None
+
+
+def _validate_segment_data(data: bytes) -> bytes | None:
+    """Reject error/placeholder payloads and strip decoy image headers over TS."""
+    if not data:
+        return None
+    head = data[:64].lstrip().lower()
+    if head.startswith((b'<!doctype', b'<html', b'<?xml', b'{', b'error')):
+        return None
+
+    is_image = (
+        data.startswith(b'\x89PNG\r\n\x1a\n')
+        or data.startswith(b'\xff\xd8\xff')
+        or data.startswith((b'GIF87a', b'GIF89a'))
+    )
+    if is_image:
+        limit = min(len(data), 4096)
+        pos = 0
+        while pos < limit:
+            pos = data.find(b'\x47', pos, limit)
+            if pos == -1:
+                break
+            if (
+                pos + 188 < len(data)
+                and data[pos + 188] == 0x47
+                and (pos + 376 >= len(data) or data[pos + 376] == 0x47)
+            ):
+                return data[pos:]
+            pos += 1
+        return None
+
+    return data
+
+
+def _is_mpegts_file(path: str) -> bool:
+    """Return True if the file starts with MPEG-TS sync bytes."""
+    try:
+        with open(path, 'rb') as f:
+            header = f.read(376)
+    except OSError:
+        return False
+    if not header or header[0] != 0x47:
+        return False
+    if len(header) >= 189 and header[188] != 0x47:
+        return False
+    return True
 
 
 def _host_of(url: str) -> str:
@@ -103,7 +169,7 @@ def _parse_attrs(tag: str) -> dict:
 
 
 class DizipalPlugin(BaseCrawler):
-    """Dizipal (dizipal2337.com) support.
+    """Dizipal (dizipal2339.com+) support.
 
     The site is a JS player:
       1. Episode page contains an encrypted iframe URL in [data-rm-k].
@@ -333,15 +399,26 @@ class DizipalPlugin(BaseCrawler):
         raise RuntimeError('Player gate çözümlenemedi.')
 
     @staticmethod
-    def _master_url(cfg: dict, gate_value: int) -> str:
+    def _master_urls(cfg: dict, gate_value: int) -> list[str]:
         sources = cfg.get('sources') or []
         if not sources:
             raise RuntimeError('Player yapılandırmasında video kaynağı yok.')
-        master = sources[0].get('master') or ''
-        if not master:
+        urls = []
+        for src in sources:
+            master = (src.get('master') if isinstance(src, dict) else '') or ''
+            if not master:
+                continue
+            sep = '&' if '?' in master else '?'
+            candidate = f'{master}{sep}p={gate_value}'
+            if candidate not in urls:
+                urls.append(candidate)
+        if not urls:
             raise RuntimeError('Player master kaynağı boş.')
-        sep = '&' if '?' in master else '?'
-        return f'{master}{sep}p={gate_value}'
+        return urls
+
+    @classmethod
+    def _master_url(cls, cfg: dict, gate_value: int) -> str:
+        return cls._master_urls(cfg, gate_value)[0]
 
     # ------------------------------------------------------------------ #
     # HLS parsing / downloading
@@ -371,19 +448,6 @@ class DizipalPlugin(BaseCrawler):
                 last = e
                 break
         raise RuntimeError(f'Oynatma listesi alınamadı: {last}')
-
-    @staticmethod
-    def _rewrite_segment_extensions(playlist: str) -> str:
-        """The player serves MPEG-TS with .jpg/.m4s-looking names; normalize to .ts."""
-        out = []
-        for line in playlist.splitlines():
-            s = line.strip()
-            if s and not s.startswith('#'):
-                m = STREAM_RE.search(s)
-                if m and m.group(1).lower() not in ('ts', 'm4s'):
-                    s = s[: m.start()] + 'ts' + (m.group(2) or '')
-            out.append(line)
-        return '\n'.join(out)
 
     @staticmethod
     def _parse_playlist(playlist: str, base_url: str):
@@ -499,6 +563,8 @@ class DizipalPlugin(BaseCrawler):
         cooldown_lock = threading.Lock()
         cooldowns = {}
         warned_hosts = set()
+        refresh_locks = {'video': threading.Lock(), 'audio': threading.Lock()}
+        refresh_cache = {}
 
         def set_cooldown(host, seconds):
             with cooldown_lock:
@@ -532,11 +598,24 @@ class DizipalPlugin(BaseCrawler):
             refresh = job.get('refresh')
             if not refresh:
                 return None
-            try:
-                new_urls = refresh()
-            except Exception as e:
-                logging.warning('[dizipal] %s oynatma listesi yenilenemedi: %s', label, e)
-                return None
+            kind = job.get('kind') or 'video'
+            kind_lock = refresh_locks.setdefault(kind, threading.Lock())
+            new_urls = None
+            with kind_lock:
+                cached = refresh_cache.get(kind)
+                if cached and (time.time() - cached[0]) < 10.0:
+                    new_urls = cached[1]
+                else:
+                    try:
+                        new_urls = refresh()
+                    except Exception as e:
+                        logging.warning(
+                            '[dizipal] %s oynatma listesi yenilenemedi: %s',
+                            label, e,
+                        )
+                        return None
+                    if new_urls:
+                        refresh_cache[kind] = (time.time(), new_urls)
             if not new_urls:
                 return None
             old_base = os.path.basename(urlparse(job['urls'][0]).path)
@@ -564,7 +643,6 @@ class DizipalPlugin(BaseCrawler):
             deadline = time.time() + 900
             attempt = 0
             while time.time() < deadline:
-                attempt += 1
                 host = _host_of(url)
                 if time.time() < get_cooldown(host):
                     nxt = next_url(job)
@@ -575,8 +653,9 @@ class DizipalPlugin(BaseCrawler):
                     wait = max(0.5, min(30.0, (ready or time.time() + 1) - time.time()))
                     time.sleep(wait)
                     continue
+                attempt += 1
                 try:
-                    r = self.session.get(
+                    with self.session.get(
                         url,
                         headers={
                             'Referer': job.get('referer', ''),
@@ -584,69 +663,75 @@ class DizipalPlugin(BaseCrawler):
                         },
                         stream=True,
                         timeout=30,
-                    )
-                    if r.status_code == 429:
-                        wait = _parse_retry_after(r.headers.get('Retry-After')) or 20.0
-                        cooldown = min(300.0, max(1.0, wait)) + random.uniform(0, 3)
-                        set_cooldown(host, cooldown)
-                        last_exc = RuntimeError('HTTP 429')
-                        if host not in warned_hosts:
-                            warned_hosts.add(host)
-                            self.emit_status(
-                                download_id,
-                                f'CDN 429 alındı ({host}); alternatif hostlar kullanılıyor...',
-                            )
-                            logging.warning(
-                                '[dizipal] %s: host %s 429 aldı, %.0fs cooldown; '
-                                'alternatif CDN hostlarına geçiyorum',
-                                label, host, cooldown,
-                            )
-                        nxt = next_url(job, exclude=url)
-                        if nxt:
-                            url = nxt
-                            continue
-                        time.sleep(min(30.0, max(1.0, wait)))
-                        continue
-                    if r.status_code in (403, 404):
-                        r.close()
-                        last_exc = RuntimeError(f'HTTP {r.status_code}')
-                        nxt = next_url(job, exclude=url)
-                        if nxt:
-                            url = nxt
-                            continue
-                        if refreshes < 3:
-                            new_url = refresh_job(job)
-                            if new_url:
-                                refreshes += 1
-                                logging.warning(
-                                    "[dizipal] %s segmenti %s CDN'de 404; "
-                                    'oynatma listesi yenilendi, yeni URL denendi',
-                                    label, host,
+                    ) as r:
+                        if r.status_code == 429:
+                            wait = _parse_retry_after(r.headers.get('Retry-After')) or 20.0
+                            cooldown = min(300.0, max(1.0, wait)) + random.uniform(0, 3)
+                            set_cooldown(host, cooldown)
+                            last_exc = RuntimeError('HTTP 429')
+                            should_warn = False
+                            with cooldown_lock:
+                                if host not in warned_hosts:
+                                    warned_hosts.add(host)
+                                    should_warn = True
+                            if should_warn:
+                                self.emit_status(
+                                    download_id,
+                                    f'CDN 429 alındı ({host}); alternatif hostlar kullanılıyor...',
                                 )
-                                url = new_url
+                                logging.warning(
+                                    '[dizipal] %s: host %s 429 aldı, %.0fs cooldown; '
+                                    'alternatif CDN hostlarına geçiyorum',
+                                    label, host, cooldown,
+                                )
+                            nxt = next_url(job, exclude=url)
+                            if nxt:
+                                url = nxt
                                 continue
-                        time.sleep(min(10.0, 1.0 + attempt))
-                        continue
-                    r.raise_for_status()
-                    data = r.content
-                    if not data:
-                        last_exc = RuntimeError('Boş segment')
+                            time.sleep(min(30.0, max(1.0, wait)))
+                            continue
+                        if r.status_code in (403, 404):
+                            last_exc = RuntimeError(f'HTTP {r.status_code}')
+                            nxt = next_url(job, exclude=url)
+                            if nxt:
+                                url = nxt
+                                continue
+                            if refreshes < 3:
+                                new_url = refresh_job(job)
+                                if new_url:
+                                    refreshes += 1
+                                    logging.warning(
+                                        "[dizipal] %s segmenti %s CDN'de 404; "
+                                        'oynatma listesi yenilendi, yeni URL denendi',
+                                        label, host,
+                                    )
+                                    url = new_url
+                                    continue
+                            time.sleep(min(10.0, 1.0 + attempt))
+                            continue
+                        r.raise_for_status()
+                        data = r.content
+                        expected_len = (r.headers.get('Content-Length') or '').strip()
+                        if expected_len.isdigit() and len(data) < int(expected_len):
+                            last_exc = RuntimeError(
+                                f'Eksik segment ({len(data)}/{expected_len} bayt)'
+                            )
+                            nxt = next_url(job, exclude=url)
+                            if nxt:
+                                url = nxt
+                                continue
+                            time.sleep(min(10.0, 1.0 + attempt))
+                            continue
+                    validated = _validate_segment_data(data)
+                    if validated is None:
+                        last_exc = RuntimeError('Geçersiz veya boş segment verisi')
                         nxt = next_url(job, exclude=url)
                         if nxt:
                             url = nxt
                             continue
                         time.sleep(1)
                         continue
-                    head = data[:64].lstrip()
-                    if head.lower().startswith((b'<!doctype', b'<html')):
-                        last_exc = RuntimeError('Segment HTML hata sayfası döndü')
-                        r.close()
-                        nxt = next_url(job, exclude=url)
-                        if nxt:
-                            url = nxt
-                            continue
-                        time.sleep(1)
-                        continue
+                    data = validated
                     with open(job['path'], 'wb') as f:
                         f.write(data)
                     with lock:
@@ -662,7 +747,7 @@ class DizipalPlugin(BaseCrawler):
                             eta = (remaining * avg_segment / speed) if speed > 0 else 0
                             self._emit_progress(
                                 download_id,
-                                progress=100.0 * state['done'] / progress_total,
+                                progress=95.0 * state['done'] / progress_total,
                                 downloaded_bytes=state['bytes'],
                                 total_bytes=0,
                                 speed=speed,
@@ -695,47 +780,119 @@ class DizipalPlugin(BaseCrawler):
         audio_paths,
         output_path,
         download_id,
+        work_dir=None,
     ):
-        temp_dir = os.path.dirname(output_path) or '.'
-        video_list = os.path.join(temp_dir, '.video_concat.txt')
-        audio_list = os.path.join(temp_dir, '.audio_concat.txt')
+        work_dir = work_dir or os.path.dirname(output_path) or '.'
+        os.makedirs(work_dir, exist_ok=True)
+        temp_files = []
 
         def write_list(path, paths):
             with open(path, 'w', encoding='utf-8') as f:
                 for p in paths:
                     f.write(f"file '{p.replace(chr(39), chr(92) + chr(39))}'\n")
+            temp_files.append(path)
 
-        write_list(video_list, video_paths)
-        if audio_paths:
-            write_list(audio_list, audio_paths)
+        def concat_ts(paths, dest_path):
+            with open(dest_path, 'wb') as out_f:
+                for p in paths:
+                    with open(p, 'rb') as in_f:
+                        shutil.copyfileobj(in_f, out_f, length=1024 * 1024)
+            temp_files.append(dest_path)
 
-        cmd = ['ffmpeg', '-hide_banner', '-loglevel', 'error', '-y']
-        if audio_paths:
-            cmd += ['-f', 'concat', '-safe', '0', '-i', video_list,
-                    '-f', 'concat', '-safe', '0', '-i', audio_list]
-        else:
-            cmd += ['-f', 'concat', '-safe', '0', '-i', video_list]
-        cmd += ['-c', 'copy', '-movflags', '+faststart', output_path]
+        def format_ffmpeg_err(stderr_bytes):
+            text = (stderr_bytes or b'').decode('utf-8', errors='replace')
+            lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+            tail = ' | '.join(lines[-6:])
+            if len(tail) > 500:
+                tail = tail[-500:]
+            return tail or 'bilinmeyen ffmpeg hatası'
+
+        def run_ffmpeg(cmd):
+            try:
+                return subprocess.run(
+                    cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=3600
+                )
+            except FileNotFoundError:
+                raise RuntimeError('ffmpeg sistemi kurulu değil; indirme yapılmadı.')
+            except subprocess.TimeoutExpired:
+                raise RuntimeError('Birleştirme (ffmpeg) zaman aşımına uğradı.')
 
         try:
-            result = subprocess.run(
-                cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=3600
-            )
-        except FileNotFoundError:
-            raise RuntimeError('ffmpeg sistemi kurulu değil; indirme yapılmadı.')
-        except subprocess.TimeoutExpired:
-            raise RuntimeError('Birleştirme (ffmpeg) zaman aşımına uğradı.')
+            input_args = []
+            if video_paths and _is_mpegts_file(video_paths[0]):
+                video_ts = os.path.join(work_dir, 'video.ts')
+                concat_ts(video_paths, video_ts)
+                input_args += [
+                    '-fflags', '+discardcorrupt+genpts',
+                    '-err_detect', 'ignore_err',
+                    '-f', 'mpegts', '-i', video_ts,
+                ]
+            else:
+                video_list = os.path.join(work_dir, '.video_concat.txt')
+                write_list(video_list, video_paths)
+                input_args += [
+                    '-fflags', '+discardcorrupt+genpts',
+                    '-err_detect', 'ignore_err',
+                    '-f', 'concat', '-safe', '0', '-i', video_list,
+                ]
+
+            if audio_paths:
+                if _is_mpegts_file(audio_paths[0]):
+                    audio_ts = os.path.join(work_dir, 'audio.ts')
+                    concat_ts(audio_paths, audio_ts)
+                    input_args += [
+                        '-fflags', '+discardcorrupt+genpts',
+                        '-err_detect', 'ignore_err',
+                        '-f', 'mpegts', '-i', audio_ts,
+                    ]
+                else:
+                    audio_list = os.path.join(work_dir, '.audio_concat.txt')
+                    write_list(audio_list, audio_paths)
+                    input_args += [
+                        '-fflags', '+discardcorrupt+genpts',
+                        '-err_detect', 'ignore_err',
+                        '-f', 'concat', '-safe', '0', '-i', audio_list,
+                    ]
+                map_args = ['-map', '0:v:0', '-map', '1:a:0']
+                copy_args = ['-c', 'copy', '-bsf:a', 'aac_adtstoasc', '-movflags', '+faststart']
+            else:
+                map_args = ['-map', '0:v:0', '-map', '0:a?']
+                copy_args = ['-c', 'copy', '-movflags', '+faststart']
+
+            base_cmd = ['ffmpeg', '-hide_banner', '-loglevel', 'error', '-y'] + input_args + map_args
+            result = run_ffmpeg(base_cmd + copy_args + [output_path])
+
+            if (
+                result.returncode != 0
+                or not os.path.isfile(output_path)
+                or os.path.getsize(output_path) == 0
+            ):
+                logging.warning(
+                    '[dizipal] Stream copy birleştirme başarısız (%s); '
+                    'ses AAC olarak yeniden kodlanarak deneniyor...',
+                    format_ffmpeg_err(result.stderr),
+                )
+                fallback_args = [
+                    '-c:v', 'copy', '-c:a', 'aac', '-b:a', '192k',
+                    '-movflags', '+faststart',
+                ]
+                result = run_ffmpeg(base_cmd + fallback_args + [output_path])
+
+            if (
+                result.returncode != 0
+                or not os.path.isfile(output_path)
+                or os.path.getsize(output_path) == 0
+            ):
+                raise RuntimeError(
+                    f'Video birleştirilemedi: {format_ffmpeg_err(result.stderr)}'
+                )
         finally:
-            for tmp in (video_list, audio_list):
+            for tmp in temp_files:
                 try:
                     if os.path.isfile(tmp):
                         os.remove(tmp)
                 except OSError:
                     pass
-
-        if result.returncode != 0 or not os.path.isfile(output_path):
-            err = (result.stderr or b'').decode('utf-8', errors='replace')[-1000:]
-            raise RuntimeError(f'Vediyo birleştirilemedi: {err[-500:]}')
 
         self.emit_status(download_id, 'Video birleştirildi, dosya hazır.')
 
@@ -779,41 +936,41 @@ class DizipalPlugin(BaseCrawler):
                     show = m.group('show').strip()
                     season = m.group('season')
                     episode = m.group('episode')
-                    poster = poster or node.get('image')
+                    poster = poster or _extract_poster_url(node.get('image'), url)
                     break
             if show:
                 break
 
-        # 2) URL / h1 / og:title fallbacks
-        m_url = EPISODE_URL_RE.search(url)
-        if m_url:
-            if not show:
-                show = m_url.group('show').replace('-', ' ').strip()
-            season = season or m_url.group('season')
-            episode = episode or m_url.group('episode')
-
+        # 2) h1 / og:title fallbacks (before URL slug so proper titles win)
         h1 = soup.find('h1')
         h1_text = h1.get_text(' ', strip=True) if h1 else ''
-        if not show:
+        h1_clean = re.sub(r'^\d+\.\s*Bölüm\s*[—–\-:|]\s*', '', h1_text, flags=re.IGNORECASE)
+        if not show and h1_clean:
             # e.g. "1. Bölüm — Beklenen Mehdi 1. Sezon 1. Bölüm İzle"
             m_h1 = re.search(
                 r'(?P<show>.+?)\s+(?P<season>\d+)\.\s*Sezon\s+'
                 r'(?P<episode>\d+)\.\s*Bölüm',
-                h1_text,
+                h1_clean,
                 re.IGNORECASE,
             )
             if m_h1:
-                show = m_h1.group('show').strip(' —-')
+                show = m_h1.group('show').strip(' —–-')
                 season = season or m_h1.group('season')
                 episode = episode or m_h1.group('episode')
 
         if not show:
             og_title = soup.find('meta', property='og:title')
             if og_title and og_title.get('content'):
+                og_clean = re.sub(
+                    r'^\d+\.\s*Bölüm\s*[—–\-:|]\s*',
+                    '',
+                    og_title.get('content', '').strip(),
+                    flags=re.IGNORECASE,
+                )
                 m_og = re.search(
                     r'^(?P<show>.+?)\s+(?P<season>\d+)\.\s*Sezon\s+'
                     r'(?P<episode>\d+)\.\s*Bölüm',
-                    og_title.get('content', ''),
+                    og_clean,
                     re.IGNORECASE,
                 )
                 if m_og:
@@ -821,24 +978,26 @@ class DizipalPlugin(BaseCrawler):
                     season = season or m_og.group('season')
                     episode = episode or m_og.group('episode')
 
+        # 3) URL slug fallback (also fills missing season/episode)
+        m_url = EPISODE_URL_RE.search(url)
+        if m_url:
+            if not show:
+                show = m_url.group('show').replace('-', ' ').strip().title()
+            season = season or m_url.group('season')
+            episode = episode or m_url.group('episode')
+
         if not show:
             raise RuntimeError('Dizi adı/sezon/bölüm bilgisi bulunamadı.')
 
         if not poster:
             og_image = soup.find('meta', property='og:image')
             if og_image and og_image.get('content'):
-                poster = urljoin(url, og_image.get('content').strip())
-
-        if not season or not episode:
-            m_url = EPISODE_URL_RE.search(url)
-            if m_url:
-                season = season or m_url.group('season')
-                episode = episode or m_url.group('episode')
+                poster = _extract_poster_url(og_image.get('content'), url)
 
         return {
             'show': show,
-            'season': str(season),
-            'episode': str(episode),
+            'season': str(season) if season is not None else '',
+            'episode': str(episode) if episode is not None else '',
             'title': title,
             'poster': poster or 'N/A',
             'url': url.split('?')[0].rstrip('/'),
@@ -869,6 +1028,7 @@ class DizipalPlugin(BaseCrawler):
             else:
                 show_slug = season = None
 
+        norm_url = url.split('?')[0].split('#')[0].rstrip('/')
         links = []
         seen = set()
 
@@ -880,7 +1040,7 @@ class DizipalPlugin(BaseCrawler):
             m = EPISODE_URL_RE.search(href)
             if not m:
                 return
-            if show_slug and m.group('show') != show_slug:
+            if show_slug and m.group('show').lower() != show_slug.lower():
                 return
             if season and m.group('season') != season:
                 return
@@ -907,6 +1067,8 @@ class DizipalPlugin(BaseCrawler):
                         for item in node.get('itemListElement', []):
                             href = (item.get('item') or {}).get('@id') if isinstance(item.get('item'), dict) else item.get('item')
                             if isinstance(href, str) and '/dizi/' in href:
+                                if href.split('?')[0].split('#')[0].rstrip('/') == norm_url:
+                                    continue
                                 try:
                                     r2 = self._fetch(href, timeout=25)
                                     soup2 = BeautifulSoup(r2.text, 'html.parser')
@@ -986,7 +1148,7 @@ class DizipalPlugin(BaseCrawler):
                 info['media_type'] = 'series'
             else:
                 save_dir, filename, drive_rel_path = self.build_movie_output(
-                    info['title']
+                    info.get('title') or info.get('show') or 'video'
                 )
                 info['media_type'] = 'movie'
 
@@ -1028,11 +1190,28 @@ class DizipalPlugin(BaseCrawler):
             self.emit_status(download_id, 'Player yapılandırması ve gate çözümleniyor...')
             cfg, iframe_html = self._fetch_player_config(iframe_url, info['url'])
             gate_value = self._solve_gate(cfg, iframe_html)
-            master_url = self._master_url(cfg, gate_value)
+            master_urls = self._master_urls(cfg, gate_value)
 
             self.emit_status(download_id, 'HLS akışı hazırlanıyor...')
-            master = self._fetch_playlist(master_url, iframe_url)
-            video_uri, audio_uri, _ = self._parse_master(master, master_url)
+            video_uri = audio_uri = None
+            last_master_err = None
+            for candidate_url in master_urls:
+                try:
+                    master = self._fetch_playlist(candidate_url, iframe_url)
+                    video_uri, audio_uri, _ = self._parse_master(master, candidate_url)
+                    break
+                except SiteBlockedError:
+                    raise
+                except Exception as e:
+                    last_master_err = e
+                    logging.warning(
+                        '[dizipal] master kaynak başarısız (%s), sonraki deneniyor: %s',
+                        urlparse(candidate_url).netloc or candidate_url,
+                        e,
+                    )
+            if not video_uri:
+                raise last_master_err or RuntimeError('Master oynatma listesi alınamadı.')
+
             self.emit_status(
                 download_id,
                 f'Video: {urlparse(video_uri).netloc or "player"} | '
@@ -1040,7 +1219,6 @@ class DizipalPlugin(BaseCrawler):
             )
 
             video_playlist = self._fetch_playlist(video_uri, iframe_url)
-            video_playlist = self._rewrite_segment_extensions(video_playlist)
             video_urls, video_duration = self._parse_playlist(
                 video_playlist, video_uri
             )
@@ -1050,7 +1228,6 @@ class DizipalPlugin(BaseCrawler):
             audio_paths = []
             if audio_uri:
                 audio_playlist = self._fetch_playlist(audio_uri, iframe_url)
-                audio_playlist = self._rewrite_segment_extensions(audio_playlist)
                 audio_urls, _ = self._parse_playlist(audio_playlist, audio_uri)
             else:
                 audio_urls = []
@@ -1065,17 +1242,13 @@ class DizipalPlugin(BaseCrawler):
                 audio_hosts = _fallback_hosts(audio_urls)
 
                 def refresh_video():
-                    text = self._rewrite_segment_extensions(
-                        self._fetch_playlist(video_uri, iframe_url)
-                    )
+                    text = self._fetch_playlist(video_uri, iframe_url)
                     return self._parse_playlist(text, video_uri)[0]
 
                 def refresh_audio():
                     if not audio_uri:
                         return []
-                    text = self._rewrite_segment_extensions(
-                        self._fetch_playlist(audio_uri, iframe_url)
-                    )
+                    text = self._fetch_playlist(audio_uri, iframe_url)
                     return self._parse_playlist(text, audio_uri)[0]
 
                 jobs = []
@@ -1115,7 +1288,7 @@ class DizipalPlugin(BaseCrawler):
                     message='Dosya birleştiriliyor...',
                 )
                 self._mux_playlists(
-                    video_paths, audio_paths, output_path, download_id
+                    video_paths, audio_paths, output_path, download_id, work_dir=tmp_dir
                 )
             finally:
                 shutil.rmtree(tmp_dir, ignore_errors=True)

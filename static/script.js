@@ -92,7 +92,7 @@ function escapeHtml(str) {
 }
 
 let supportedHostPatterns = [
-    /^(www\.)?(dizibox|hdfilmcehennemi|hdcehennemi|filmmakinesi|filmdozu|hdfilmdiziizle|hdfilmkedisi|filmlerizlesene|bicaps|venusfilmizle|filmmodu|filmizyon|hdfullonlinefilmizle|hdfilmhome|yenifilmlerizle|buzfilmizle|fullhdfilmizlesene|fullhdfilm)\d*\.[a-z]{2,10}$/i
+    /^(www\.)?(dizibox|dizipal|hdfilmcehennemi|hdcehennemi|filmmakinesi|filmdozu|hdfilmdiziizle|hdfilmkedisi|filmlerizlesene|bicaps|venusfilmizle|filmmodu|filmizyon|hdfullonlinefilmizle|hdfilmhome|yenifilmlerizle|buzfilmizle|fullhdfilmizlesene|fullhdfilm)\d*\.[a-z]{2,10}$/i
 ];
 
 function isSupportedUrl(val) {
@@ -205,7 +205,8 @@ function renderSourcesGrid() {
 
     const filtered = cachedSources.filter(src => {
         const catOk = activeSourceCategory === 'all' || src.category === activeSourceCategory;
-        const qOk = !q || src.name.toLowerCase().includes(q) || src.url.toLowerCase().includes(q);
+        const mirrorOk = (src.mirrors || []).some(m => m.toLowerCase().includes(q));
+        const qOk = !q || src.name.toLowerCase().includes(q) || src.url.toLowerCase().includes(q) || mirrorOk;
         return catOk && qOk;
     });
 
@@ -221,6 +222,18 @@ function renderSourcesGrid() {
             hostText = new URL(src.url).hostname;
         } catch {}
 
+        let mirrorsHtml = '';
+        if (Array.isArray(src.mirrors) && src.mirrors.length > 1) {
+            const pills = src.mirrors.slice(1).map(m => {
+                let mHost = m;
+                try {
+                    mHost = new URL(m).hostname;
+                } catch {}
+                return `<a href="${escapeHtml(m)}" target="_blank" rel="noopener noreferrer" class="source-mirror-pill mono-font">${escapeHtml(mHost)}</a>`;
+            }).join('');
+            mirrorsHtml = `<div class="source-mirrors">${pills}</div>`;
+        }
+
         const card = document.createElement('div');
         card.className = 'source-card panel';
         card.innerHTML = `
@@ -231,6 +244,7 @@ function renderSourcesGrid() {
                 </div>
                 <span class="source-badge ${escapeHtml(src.category)}">${escapeHtml(src.badge)}</span>
             </div>
+            ${mirrorsHtml}
             <div class="source-actions">
                 <a href="${escapeHtml(src.url)}" target="_blank" rel="noopener noreferrer" class="btn-secondary source-btn">
                     <i class="fas fa-external-link-alt"></i> Siteyi Aç

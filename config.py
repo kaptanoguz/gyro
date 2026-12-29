@@ -100,7 +100,14 @@ class Config:
         {
             'id': 'dizipal',
             'name': 'Dizipal',
-            'url': 'https://dizipal2337.com/',
+            'url': 'https://dizipal2339.com/',
+            'mirrors': [
+                'https://dizipal2339.com/',
+                'https://dizipal2340.com/',
+                'https://dizipal2341.com/',
+                'https://dizipal2342.com/',
+                'https://dizipal2343.com/',
+            ],
             'host_pattern': r'^(?:www\.)?dizipal\d*\.[a-z]{2,10}$',
             'category': 'dizi',
             'badge': 'Dizi',

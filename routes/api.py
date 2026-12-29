@@ -24,6 +24,7 @@ def init_api_routes(download_service, engine):
                 'id': s['id'],
                 'name': s['name'],
                 'url': s['url'],
+                'mirrors': s.get('mirrors', []),
                 'host_pattern': s['host_pattern'],
                 'category': s['category'],
                 'badge': s['badge'],
