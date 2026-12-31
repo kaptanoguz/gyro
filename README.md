@@ -20,7 +20,7 @@ Dizibox Downloader'ın komut satırı aracını, **güvenliği artırılmış mo
 En güncel sürümü [Releases](https://github.com/kaptanoguz/gyro/releases/latest) sayfasından indirip kurabilirsiniz:
 
 ```bash
-sudo apt install ./gyro_2.0.4_all.deb
+sudo apt install ./gyro_2.0.5_all.deb
 ```
 
 Kurulumdan sonra uygulama menüsünden **Gyro**'yu açabilir veya terminalden yönetebilirsiniz:
@@ -38,10 +38,10 @@ Kullanıcı ayarları `~/.config/gyro/.env` dosyasından okunur (örnek için `.
 **`.deb` paketini yerelde oluşturmak için:**
 
 ```bash
-./packaging/build-deb.sh 2.0.4
+./packaging/build-deb.sh 2.0.5
 ```
 
-Çıktı `dist/gyro_2.0.4_all.deb` ve `dist/SHA256SUMS.txt` olarak üretilir.
+Çıktı `dist/gyro_2.0.5_all.deb` ve `dist/SHA256SUMS.txt` olarak üretilir.
 
 ### 🚀 Kaynaktan Kurulum
 
