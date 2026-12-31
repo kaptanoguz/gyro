@@ -372,14 +372,13 @@ class DizipalPlugin(BaseCrawler):
         except Exception:
             return DEFAULT_GATE_SALT
 
-    def _solve_gate(self, cfg: dict, iframe_html: str) -> int:
+    def _solve_gate_with_salt(self, cfg: dict, salt: str) -> int:
         gate = cfg.get('gate') or {}
         nonce = str(gate.get('n') or '')
         bits = int(gate.get('b') or 12)
         if not nonce:
             return 0
 
-        salt = self._extract_gate_salt(iframe_html)
         prefix = nonce + salt
         suffix = salt
         mask = (1 << bits) - 1
@@ -397,6 +396,123 @@ class DizipalPlugin(BaseCrawler):
                 return i
             i += 1
         raise RuntimeError('Player gate çözümlenemedi.')
+
+    def _solve_gate(self, cfg: dict, iframe_html: str) -> int:
+        return self._solve_gate_with_salt(cfg, self._extract_gate_salt(iframe_html))
+
+    @staticmethod
+    def _host_variants(url: str):
+        """Other dplayer82 player nodes for the same master URL."""
+        p = urlparse(url)
+        host = p.hostname or ''
+        if not host.endswith('.dplayer82.site'):
+            return []
+        domain = host.split('.', 1)[1]
+        variants = []
+        for label in ('sn', 'three', 'two', 'five'):
+            new_host = f'{label}.{domain}'
+            if new_host != host:
+                variants.append(
+                    urlunparse((p.scheme, new_host, p.path, p.params, p.query, p.fragment))
+                )
+        return variants
+
+    def _master_candidates(self, cfg: dict, iframe_html: str):
+        """Master URL variants: normal gate, default salt, gate-less, other nodes."""
+        candidates = []
+        gate = self._solve_gate(cfg, iframe_html)
+        for url in self._master_urls(cfg, gate):
+            candidates.append((f'p={gate}', url))
+
+        salt = self._extract_gate_salt(iframe_html)
+        if salt != DEFAULT_GATE_SALT:
+            gate_default = self._solve_gate_with_salt(cfg, DEFAULT_GATE_SALT)
+            if gate_default != gate:
+                for url in self._master_urls(cfg, gate_default):
+                    candidates.append((f'default-salt p={gate_default}', url))
+
+        if candidates:
+            first_label, first_url = candidates[0]
+            for variant in self._host_variants(first_url):
+                if variant != first_url:
+                    candidates.append(
+                        (f'{first_label} @ {urlparse(variant).hostname}', variant)
+                    )
+            no_p = first_url.rsplit('&p=', 1)[0]
+            candidates.append(('p yok', no_p))
+
+        seen = set()
+        unique = []
+        for label, url in candidates:
+            if url not in seen:
+                seen.add(url)
+                unique.append((label, url))
+        return unique
+
+    def _resolve_stream_urls(self, episode_url, download_id=None, attempts=3):
+        """Resolve iframe/player config/gate/master and HLS playlists.
+
+        The player host/gate/master can rotate or expire; on failure a fresh
+        iframe/config is resolved and the master is retried with its normal,
+        default-salt and gate-less variants.
+        """
+        last_error = None
+        for attempt in range(attempts):
+            try:
+                if download_id:
+                    self.emit_status(download_id, 'Dizipal oynatıcısı çözümleniyor...')
+                iframe_url = self._resolve_iframe(episode_url)
+                cfg, iframe_html = self._fetch_player_config(iframe_url, episode_url)
+                candidates = self._master_candidates(cfg, iframe_html)
+
+                master = None
+                used_url = None
+                last_master_err = None
+                for label, candidate in candidates:
+                    try:
+                        master = self._fetch_playlist(candidate, iframe_url)
+                        used_url = candidate
+                        logging.info(
+                            '[dizipal] master alındı (%s, %s)',
+                            urlparse(candidate).netloc, label,
+                        )
+                        break
+                    except Exception as e:
+                        last_master_err = e
+                        logging.warning(
+                            '[dizipal] master denemesi başarısız (%s): %s', label, e
+                        )
+                if master is None:
+                    raise RuntimeError(f'Master oynatma listesi alınamadı: {last_master_err}')
+
+                video_uri, audio_uri, _ = self._parse_master(master, used_url)
+                if download_id:
+                    self.emit_status(
+                        download_id,
+                        f'Video: {urlparse(video_uri).netloc or "player"} | '
+                        f'Ses: {"evet" if audio_uri else "hayır"}',
+                    )
+
+                video_playlist = self._fetch_playlist(video_uri, iframe_url)
+                video_urls, _ = self._parse_playlist(video_playlist, video_uri)
+                if not video_urls:
+                    raise RuntimeError('Video oynatma listesi boş.')
+
+                audio_urls = []
+                if audio_uri:
+                    audio_playlist = self._fetch_playlist(audio_uri, iframe_url)
+                    audio_urls, _ = self._parse_playlist(audio_playlist, audio_uri)
+
+                return iframe_url, video_uri, audio_uri, video_urls, audio_urls
+            except Exception as e:
+                last_error = e
+                logging.warning(
+                    '[dizipal] Akış çözümlenmesi denemesi %d/%d başarısız: %s',
+                    attempt + 1, attempts, e,
+                )
+                if attempt < attempts - 1:
+                    time.sleep(2 + attempt * 3)
+        raise RuntimeError(f'Oynatıcı akışı çözümlenemedi: {last_error}')
 
     @staticmethod
     def _master_urls(cfg: dict, gate_value: int) -> list[str]:
@@ -1185,52 +1301,9 @@ class DizipalPlugin(BaseCrawler):
                     'ffmpeg sistemi kurulu değil. Dizipal indirmeleri için ffmpeg gerekli.'
                 )
 
-            self.emit_status(download_id, 'Dizipal oynatıcısı çözümleniyor...')
-            iframe_url = self._resolve_iframe(info['url'])
-            self.emit_status(download_id, 'Player yapılandırması ve gate çözümleniyor...')
-            cfg, iframe_html = self._fetch_player_config(iframe_url, info['url'])
-            gate_value = self._solve_gate(cfg, iframe_html)
-            master_urls = self._master_urls(cfg, gate_value)
-
-            self.emit_status(download_id, 'HLS akışı hazırlanıyor...')
-            video_uri = audio_uri = None
-            last_master_err = None
-            for candidate_url in master_urls:
-                try:
-                    master = self._fetch_playlist(candidate_url, iframe_url)
-                    video_uri, audio_uri, _ = self._parse_master(master, candidate_url)
-                    break
-                except SiteBlockedError:
-                    raise
-                except Exception as e:
-                    last_master_err = e
-                    logging.warning(
-                        '[dizipal] master kaynak başarısız (%s), sonraki deneniyor: %s',
-                        urlparse(candidate_url).netloc or candidate_url,
-                        e,
-                    )
-            if not video_uri:
-                raise last_master_err or RuntimeError('Master oynatma listesi alınamadı.')
-
-            self.emit_status(
-                download_id,
-                f'Video: {urlparse(video_uri).netloc or "player"} | '
-                f'Ses: {"evet" if audio_uri else "hayır"}',
+            iframe_url, video_uri, audio_uri, video_urls, audio_urls = self._resolve_stream_urls(
+                info['url'], download_id
             )
-
-            video_playlist = self._fetch_playlist(video_uri, iframe_url)
-            video_urls, video_duration = self._parse_playlist(
-                video_playlist, video_uri
-            )
-            if not video_urls:
-                raise RuntimeError('Video oynatma listesi boş.')
-
-            audio_paths = []
-            if audio_uri:
-                audio_playlist = self._fetch_playlist(audio_uri, iframe_url)
-                audio_urls, _ = self._parse_playlist(audio_playlist, audio_uri)
-            else:
-                audio_urls = []
 
             total_urls = len(video_urls) + len(audio_urls)
             if total_urls == 0:
