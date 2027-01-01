@@ -70,5 +70,31 @@ class DBService:
                 self.db['history'].append(item)
         self.save_db()
 
+    def delete_history(self, item_id):
+        with self.lock:
+            before = len(self.db['history'])
+            self.db['history'] = [
+                h for h in self.db['history'] if h.get('id') != item_id
+            ]
+            changed = len(self.db['history']) != before
+        if changed:
+            self.save_db()
+            return True
+        return False
+
+    def delete_history_ids(self, item_ids):
+        ids = {i for i in item_ids if i}
+        if not ids:
+            return 0
+        with self.lock:
+            before = len(self.db['history'])
+            self.db['history'] = [
+                h for h in self.db['history'] if h.get('id') not in ids
+            ]
+            removed = before - len(self.db['history'])
+        if removed:
+            self.save_db()
+        return removed
+
 
 db_service = DBService()

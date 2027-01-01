@@ -42,6 +42,15 @@ def init_api_routes(download_service, engine):
     def get_queue():
         return jsonify({'downloads': download_service.get_queue_items()})
 
+    @api_bp.route('/queue/errors', methods=['DELETE'])
+    def clear_queue_errors():
+        return jsonify(download_service.clear_errors())
+
+    @api_bp.route('/queue/<dl_id>', methods=['DELETE'])
+    def remove_queue_item(dl_id):
+        result, status = download_service.remove_item(dl_id)
+        return jsonify(result), status
+
     @api_bp.route('/add_download', methods=['POST'])
     def add_download():
         data = request.get_json(silent=True) or {}

@@ -369,6 +369,7 @@ function updateModeLabels() {
 const btnDownload = document.getElementById('btn-download');
 const queueList = document.getElementById('queue-list');
 const queueCount = document.getElementById('queue-count');
+const btnClearErrors = document.getElementById('btn-clear-errors');
 
 let activeDownloads = {};
 
@@ -449,6 +450,7 @@ function createQueueItem(dl) {
 
     const info = dl.info || {};
     const status = dl.status || 'pending';
+    const isDownloading = status === 'downloading';
     let subText = info.title || 'Hazırlanıyor...';
     if (status === 'completed') subText = 'Tamamlandı';
     if (status === 'error') subText = dl.error || 'İndirme başarısız oldu.';
@@ -465,12 +467,24 @@ function createQueueItem(dl) {
             <h4>${escapeHtml(formatQueueTitle(info))}${targetTag}${originTag}</h4>
             <p id="progress-text-${escapeHtml(dl.id)}">${escapeHtml(subText)}</p>
         </div>
-        <div class="status-badge status-${escapeHtml(status)}" id="badge-${escapeHtml(dl.id)}">
-            ${getStatusText(status)}
+        <div class="queue-actions">
+            <div class="status-badge status-${escapeHtml(status)}" id="badge-${escapeHtml(dl.id)}">
+                ${getStatusText(status)}
+            </div>
+            <button type="button" class="queue-remove" id="remove-${escapeHtml(dl.id)}"
+                title="${isDownloading ? 'Aktif indirme kaldırılamaz' : 'Kaldır'}"
+                aria-label="Kaldır" ${isDownloading ? 'disabled' : ''}>
+                <i class="fas fa-times"></i>
+            </button>
         </div>
         <div class="shimmer-progress" id="progress-bar-${escapeHtml(dl.id)}"></div>
     `;
     queueList.prepend(item);
+
+    const rmBtn = item.querySelector('.queue-remove');
+    if (rmBtn) {
+        rmBtn.addEventListener('click', () => removeQueueItem(dl.id, rmBtn));
+    }
 
     const pb = document.getElementById(`progress-bar-${dl.id}`);
     if (pb) {
@@ -483,6 +497,55 @@ function createQueueItem(dl) {
         } else if (status === 'downloading' && dl.last_progress) {
             applyProgressToDom(dl.last_progress);
         }
+    }
+
+    updateClearErrorsButton();
+}
+
+function updateClearErrorsButton() {
+    if (!btnClearErrors) return;
+    const hasErrors = !!document.querySelector('#queue-list .status-badge.status-error');
+    btnClearErrors.hidden = !hasErrors;
+}
+
+function removeQueueItemFromDom(id) {
+    const el = document.getElementById(`queue-${id}`);
+    if (el) el.remove();
+    delete activeDownloads[id];
+    updateQueueCount();
+    updateClearErrorsButton();
+}
+
+function setRemoveButtonState(button, status) {
+    if (!button) return;
+    const isDownloading = status === 'downloading';
+    button.disabled = isDownloading;
+    button.title = isDownloading ? 'Aktif indirme kaldırılamaz' : 'Kaldır';
+    button.innerHTML = '<i class="fas fa-times"></i>';
+}
+
+async function removeQueueItem(id, button) {
+    if (button) {
+        button.disabled = true;
+        button.innerHTML = '<i class="fas fa-spinner fa-spin"></i>';
+    }
+    try {
+        const res = await fetch(`/api/queue/${encodeURIComponent(id)}`, {
+            method: 'DELETE',
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+            const status = activeDownloads[id]?.status;
+            setRemoveButtonState(button, status || 'error');
+            showToast(data.error || 'Kuyruktan kaldırılamadı.', 'error');
+            return;
+        }
+        removeQueueItemFromDom(id);
+        showToast('Kuyruktan kaldırıldı.', 'success');
+    } catch (err) {
+        const status = activeDownloads[id]?.status;
+        setRemoveButtonState(button, status || 'error');
+        showToast('Sunucu ile bağlantı kurulamadı.', 'error');
     }
 }
 
@@ -507,6 +570,7 @@ async function loadQueue() {
             activeDownloads[dl.id] = dl;
         });
         updateQueueCount();
+        updateClearErrorsButton();
     } catch (err) {
         console.error('Queue load error:', err);
     }
@@ -586,11 +650,50 @@ socket.on('queue_update', (data) => {
             }
         }
     }
+
+    const rmBtn = document.getElementById(`remove-${data.id}`);
+    if (rmBtn) setRemoveButtonState(rmBtn, data.status);
+    updateClearErrorsButton();
+});
+
+socket.on('queue_item_removed', (data) => {
+    if (!data || !data.id) return;
+    removeQueueItemFromDom(data.id);
 });
 
 socket.on('download_progress', (data) => {
     applyProgressToDom(data);
 });
+
+if (btnClearErrors) {
+    btnClearErrors.addEventListener('click', async () => {
+        btnClearErrors.disabled = true;
+        btnClearErrors.innerHTML = '<i class="fas fa-spinner fa-spin"></i> Temizleniyor...';
+        try {
+            const res = await fetch('/api/queue/errors', { method: 'DELETE' });
+            const data = await res.json().catch(() => ({}));
+            if (!res.ok) {
+                showToast(data.error || 'Hatalar temizlenemedi.', 'error');
+                return;
+            }
+            document.querySelectorAll('#queue-list .queue-item').forEach(el => {
+                if (el.querySelector('.status-badge.status-error')) {
+                    const id = el.id.replace('queue-', '');
+                    delete activeDownloads[id];
+                    el.remove();
+                }
+            });
+            updateQueueCount();
+            updateClearErrorsButton();
+            showToast(`${data.removed || 0} hata öğesi kuyruktan kaldırıldı.`, 'success');
+        } catch (err) {
+            showToast('Sunucu ile bağlantı kurulamadı.', 'error');
+        } finally {
+            btnClearErrors.disabled = false;
+            btnClearErrors.innerHTML = '<i class="fas fa-trash-alt"></i> Hataları Temizle';
+        }
+    });
+}
 
 function formatBytes(bytes, decimals = 2) {
     if (!+bytes) return '0 Bytes';

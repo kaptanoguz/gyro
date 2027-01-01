@@ -122,7 +122,12 @@
                 <div class="section-block">
                     <div class="section-header">
                         <span class="section-label">İndirme Kuyruğu</span>
-                        <span class="badge mono-font" id="queue-count">0 Öğe</span>
+                        <div class="queue-header-actions">
+                            <button type="button" id="btn-clear-errors" class="btn-ghost btn-sm" hidden>
+                                <i class="fas fa-trash-alt"></i> Hataları Temizle
+                            </button>
+                            <span class="badge mono-font" id="queue-count">0 Öğe</span>
+                        </div>
                     </div>
                     <div class="panel queue-panel">
                         <div class="queue-list" id="queue-list">

@@ -39,6 +39,48 @@ class DownloadService:
             remote_sync.sync_item(download_item)
         self.start_worker()
 
+    def remove_item(self, item_id):
+        """Remove a finished/pending item from the queue and history."""
+        with self.queue_lock:
+            item = self.items.get(item_id)
+            if not item:
+                return {'ok': False, 'error': 'Kuyrukta bu indirme bulunamadı.'}, 404
+            if item.get('status') == 'downloading':
+                return {
+                    'ok': False,
+                    'error': 'Aktif indirme kaldırılamaz. Lütfen bitmesini bekleyin.',
+                }, 409
+            self.queue[:] = [x for x in self.queue if x.get('id') != item_id]
+            self.items.pop(item_id, None)
+
+        db_service.delete_history(item_id)
+        if remote_sync.is_enabled():
+            remote_sync.sync_snapshot(list(self.items.values())[-30:])
+        if self.socketio:
+            self.socketio.emit('queue_item_removed', {'id': item_id}, namespace='/')
+        return {'ok': True, 'id': item_id}, 200
+
+    def clear_errors(self):
+        """Remove all failed items (never active downloads)."""
+        removed_ids = []
+        with self.queue_lock:
+            for item_id, item in list(self.items.items()):
+                if item.get('status') == 'error':
+                    self.queue[:] = [x for x in self.queue if x.get('id') != item_id]
+                    self.items.pop(item_id, None)
+                    removed_ids.append(item_id)
+
+        if removed_ids:
+            db_service.delete_history_ids(removed_ids)
+            if remote_sync.is_enabled():
+                remote_sync.sync_snapshot(list(self.items.values())[-30:])
+            if self.socketio:
+                for item_id in removed_ids:
+                    self.socketio.emit(
+                        'queue_item_removed', {'id': item_id}, namespace='/'
+                    )
+        return {'ok': True, 'removed': len(removed_ids), 'ids': removed_ids}
+
     def apply_remote_snapshot(self, items: list[dict]):
         for raw_item in items:
             if isinstance(raw_item, dict) and raw_item.get('id'):
