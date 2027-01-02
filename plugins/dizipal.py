@@ -372,32 +372,65 @@ class DizipalPlugin(BaseCrawler):
         except Exception:
             return DEFAULT_GATE_SALT
 
-    def _solve_gate_with_salt(self, cfg: dict, salt: str) -> int:
+    def _solve_gate_with_salt(self, cfg: dict, salt: str) -> str:
+        gate = cfg.get('gate') or {}
+        nonce = str(gate.get('n') or '')
+        if not nonce:
+            return '0'
+
+        # NP_GATE in the player page:
+        #   candidate = counter.toString(36)
+        #   if sha256(candidate + '|' + salt + '|' + nonce)[6] >>> 20 == 0:
+        #       return candidate
+        start = time.time()
+        i = 0
+        while i < 5_000_000:
+            candidate = self._to_base36(i)
+            digest = hashlib.sha256(
+                f'{candidate}|{salt}|{nonce}'.encode('utf-8')
+            ).digest()
+            # The player checks hash word #6 (bytes 24..28), top 4 bits.
+            word = int.from_bytes(digest[24:28], 'big')
+            if (word >> 20) == 0:
+                logging.info(
+                    f'[dizipal] gate çözüldü: {candidate} ({(time.time() - start):.2f}s)'
+                )
+                return candidate
+            i += 1
+        raise RuntimeError('Player gate çözümlenemedi.')
+
+    @staticmethod
+    def _to_base36(value: int) -> str:
+        if value == 0:
+            return '0'
+        chars = '0123456789abcdefghijklmnopqrstuvwxyz'
+        out = ''
+        while value:
+            out = chars[value % 36] + out
+            value //= 36
+        return out
+
+    def _solve_gate_fallback(self, cfg: dict) -> str:
+        """Gate used by np.js when the page does not provide NP_GATE.
+
+        np.js: sha256(nonce + ':' + counter)[0] >>> (32 - bits) == 0,
+        returns the decimal counter.
+        """
         gate = cfg.get('gate') or {}
         nonce = str(gate.get('n') or '')
         bits = int(gate.get('b') or 12)
         if not nonce:
-            return 0
-
-        prefix = nonce + salt
-        suffix = salt
-        mask = (1 << bits) - 1
-        start = time.time()
+            return '0'
         i = 0
         while i < 5_000_000:
-            digest = hashlib.sha256(
-                (prefix + str(i) + suffix).encode('utf-8')
-            ).digest()
-            # NP_GATE checks digest word #2 (bytes 8..12) & mask == 0
-            if (int.from_bytes(digest[8:12], 'big') & mask) == 0:
-                logging.info(
-                    f"[dizipal] gate çözüldü: {i} ({(time.time() - start):.2f}s)"
-                )
-                return i
+            digest = hashlib.sha256(f'{nonce}:{i}'.encode('utf-8')).digest()
+            word = int.from_bytes(digest[:4], 'big')
+            if (word >> (32 - bits)) == 0:
+                return str(i)
             i += 1
         raise RuntimeError('Player gate çözümlenemedi.')
 
-    def _solve_gate(self, cfg: dict, iframe_html: str) -> int:
+    def _solve_gate(self, cfg: dict, iframe_html: str) -> str:
         return self._solve_gate_with_salt(cfg, self._extract_gate_salt(iframe_html))
 
     @staticmethod
@@ -423,6 +456,12 @@ class DizipalPlugin(BaseCrawler):
         gate = self._solve_gate(cfg, iframe_html)
         for url in self._master_urls(cfg, gate):
             candidates.append((f'p={gate}', url))
+
+        # np.js uses its own fallback gate when the page has no NP_GATE.
+        fallback = self._solve_gate_fallback(cfg)
+        if fallback != gate:
+            for url in self._master_urls(cfg, fallback):
+                candidates.append((f'np.js fallback p={fallback}', url))
 
         salt = self._extract_gate_salt(iframe_html)
         if salt != DEFAULT_GATE_SALT:
@@ -515,7 +554,7 @@ class DizipalPlugin(BaseCrawler):
         raise RuntimeError(f'Oynatıcı akışı çözümlenemedi: {last_error}')
 
     @staticmethod
-    def _master_urls(cfg: dict, gate_value: int) -> list[str]:
+    def _master_urls(cfg: dict, gate_value: str) -> list[str]:
         sources = cfg.get('sources') or []
         if not sources:
             raise RuntimeError('Player yapılandırmasında video kaynağı yok.')
