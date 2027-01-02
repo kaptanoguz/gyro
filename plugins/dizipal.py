@@ -410,6 +410,146 @@ class DizipalPlugin(BaseCrawler):
             value //= 36
         return out
 
+    @staticmethod
+    def _to_base(value: int, base: int) -> str:
+        if value == 0:
+            return '0'
+        chars = '0123456789abcdefghijklmnopqrstuvwxyz'
+        if base < 2 or base > 36:
+            raise ValueError('Unsupported base')
+        out = ''
+        while value:
+            out = chars[value % base] + out
+            value //= base
+        return out
+
+    @staticmethod
+    def _np_gate_params(iframe_html: str):
+        """Parse the site's NP_GATE proof-of-work parameters.
+
+        The player embeds a minified gate function.  The salt, base, word
+        index and concatenation order can vary between titles, so read them
+        from the page instead of assuming one formula.
+        """
+        text = iframe_html or ''
+        start = text.find('window.NP_GATE=')
+        if start == -1:
+            return None
+        text = text[start:]
+        m = re.search(
+            r'window\.NP_GATE=function\s*\(\s*(\w+)\s*,\s*(\w+)\s*\)',
+            text,
+        )
+        if not m:
+            return None
+        nonce_var, hash_var = m.group(1), m.group(2)
+
+        salt_m = re.search(
+            r'var\s+(\w+)\s*=\s*String\.fromCharCode\(([^)]*)\)',
+            text,
+        )
+        if not salt_m:
+            return None
+        salt_var, salt_nums = salt_m.group(1), salt_m.group(2)
+        nums = [int(x) for x in re.findall(r'\d+', salt_nums)]
+        if not nums:
+            return None
+        try:
+            salt = ''.join(chr(n) for n in nums)
+        except Exception:
+            return None
+
+        cand_m = re.search(
+            r'var\s+(\w+)\s*=\s*(\w+)\.toString\((\d+)\)',
+            text,
+        )
+        if not cand_m:
+            return None
+        cand_var, _counter_var, base_s = cand_m.group(1), cand_m.group(2), cand_m.group(3)
+        try:
+            base = int(base_s)
+        except ValueError:
+            return None
+        if base < 2 or base > 36:
+            return None
+
+        cond_m = re.search(
+            r'if\s*\(\s*\(\s*' + re.escape(hash_var) + r'\s*\(\s*(.*?)\s*\)\s*\[\s*(\d+)\s*\]\s*>>>\s*20\s*\)\s*===?\s*0\s*\)',
+            text,
+            re.S,
+        )
+        if not cond_m:
+            return None
+        expr, word_index_s = cond_m.group(1), cond_m.group(2)
+        try:
+            word_index = int(word_index_s)
+        except ValueError:
+            return None
+        if word_index < 0 or word_index * 4 + 4 > 32:
+            return None
+
+        return {
+            'salt': salt,
+            'salt_var': salt_var,
+            'nonce_var': nonce_var,
+            'cand_var': cand_var,
+            'base': base,
+            'word_index': word_index,
+            'expr': expr,
+        }
+
+    def _solve_np_gate(self, cfg: dict, iframe_html: str):
+        """Solve the NP_GATE challenge using the parameters from the page."""
+        params = self._np_gate_params(iframe_html)
+        if not params:
+            return None
+        nonce = str((cfg.get('gate') or {}).get('n') or '')
+        if not nonce:
+            return None
+
+        salt = params['salt']
+        salt_var = params['salt_var']
+        nonce_var = params['nonce_var']
+        cand_var = params['cand_var']
+        base = params['base']
+        word_index = params['word_index']
+        expr_template = params['expr']
+
+        # The salt variable can appear more than once (e.g. nonce+salt+data+salt).
+        # Prefer the two observed layouts explicitly; the generic replacement
+        # below is only a fallback for minified variants we have not seen.
+        salt_var = params['salt_var']
+        expr = params['expr']
+        salt_re = re.compile(r'\b' + re.escape(salt_var) + r'\b')
+        nonce_re = re.compile(r'\b' + re.escape(nonce_var) + r'\b')
+        cand_re = re.compile(r'\b' + re.escape(cand_var) + r'\b')
+        direct_prefix = None
+        if '.' in expr and expr.count(salt_var) == 1:
+            # salt + nonce + '.' + candidate
+            direct_prefix = f'{salt}{nonce}.'
+        elif expr.count(salt_var) == 2:
+            # nonce + salt + candidate + salt
+            direct_prefix = None
+
+        limit = 100_000_000
+        for i in range(limit):
+            cand = self._to_base(i, base)
+            if direct_prefix is not None:
+                expr_str = direct_prefix + cand
+            elif expr.count(salt_var) == 2:
+                expr_str = f'{nonce}{salt}{cand}{salt}'
+            else:
+                expr_str = expr_template
+                expr_str = salt_re.sub(lambda _m: salt, expr_str)
+                expr_str = nonce_re.sub(lambda _m: nonce, expr_str)
+                expr_str = cand_re.sub(lambda _m: cand, expr_str)
+            digest = hashlib.sha256(expr_str.encode('utf-8')).digest()
+            start = word_index * 4
+            word = int.from_bytes(digest[start:start + 4], 'big')
+            if (word >> 20) == 0:
+                return cand
+        return None
+
     def _solve_gate_fallback(self, cfg: dict) -> str:
         """Gate used by np.js when the page does not provide NP_GATE.
 
@@ -442,7 +582,7 @@ class DizipalPlugin(BaseCrawler):
             return []
         domain = host.split('.', 1)[1]
         variants = []
-        for label in ('sn', 'three', 'two', 'five'):
+        for label in ('sn', 'four', 'three', 'two', 'five'):
             new_host = f'{label}.{domain}'
             if new_host != host:
                 variants.append(
@@ -451,8 +591,15 @@ class DizipalPlugin(BaseCrawler):
         return variants
 
     def _master_candidates(self, cfg: dict, iframe_html: str):
-        """Master URL variants: normal gate, default salt, gate-less, other nodes."""
+        """Master URL variants: real NP_GATE, current formula, fallback/default salt, other nodes."""
         candidates = []
+        # Titles use slightly different NP_GATE formulas (salt position, base,
+        # word index, separator).  Solve the one embedded in this page.
+        p_np = self._solve_np_gate(cfg, iframe_html)
+        if p_np:
+            for url in self._master_urls(cfg, p_np):
+                candidates.append((f'NP_GATE p={p_np}', url))
+
         gate = self._solve_gate(cfg, iframe_html)
         for url in self._master_urls(cfg, gate):
             candidates.append((f'p={gate}', url))
